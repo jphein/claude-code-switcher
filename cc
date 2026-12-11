@@ -839,7 +839,7 @@ print(json.dumps({"ok": True, "dry_run": False, "command": e["CC_J_CMD"], "provi
 }
 
 # The dry-run sandbox lives inside the config dir (mode 0700), so the copies it holds (env.sh can carry an API key)
-# get the same protection as the originals and never land in /tmp. Its root holds only owner (this run's pid, host and pid namespace), cfg/
+# get the same protection as the originals and never land in /tmp. Its root holds only owner (this run's pid, boot id and pid namespace), cfg/
 # and the settings copy; config entries go into cfg/ only, so none can collide with the settings copy (xreview #15 r1
 # #1). In cfg/, the files cc writes are copied in and everything else is a symlink, read-only for cc. With no config
 # dir there is nothing to protect and the real dir is not made: the sandbox goes to the runtime dir. It is removed on
@@ -854,7 +854,7 @@ _dry_setup() {
   fi
   trap 'rm -rf -- "$_cc_sbx"' EXIT
   trap 'exit 130' INT TERM
-  chmod 700 "$_cc_sbx" && printf '%s %s %s\n' "$$" "${HOSTNAME:-?}" "$(_cc_pidns)" > "$_cc_sbx/owner" \
+  chmod 700 "$_cc_sbx" && printf '%s %s %s\n' "$$" "$(_cc_boot)" "$(_cc_pidns)" > "$_cc_sbx/owner" \
     && mkdir "$_cc_sbx/cfg" || exit 1
   local f n
   if [[ -d "$CONFIG_DIR" ]]; then
@@ -876,20 +876,27 @@ _dry_setup() {
 # A sandbox is swept only when it is provably one of cc's and its run is gone (xreview #15 r1 #4): the exact mktemp
 # name shape, a real directory (no link) owned by this user, an owner file (no link, ours) naming a pid for which the
 # kernel answers "no such process". A pid that runs (even a reused one) or that cannot be signalled (another user's:
-# EPERM, xreview #15 r2 #4) keeps it, as does any other doubt; no age is trusted. The owner line is "pid host pidns":
-# a pid means something only on the host and in the pid namespace that wrote it, so a sandbox from another host or
-# container sharing this config dir is never probed, only kept (xreview #15 r6 #1); so is one whose identity is unknown.
+# EPERM, xreview #15 r2 #4) keeps it, as does any other doubt; no age is trusted. The owner line is "pid boot pidns":
+# a pid means something only in the boot of the kernel and the pid namespace that wrote it. A hostname proves neither
+# (two machines can share one over NFS, and the initial pid namespace has the same inode everywhere: xreview #15 r6 #1,
+# r7 #1), so the kernel's boot_id stands for the machine. A sandbox from another machine, boot or container sharing this
+# config dir is never probed, only kept, as is one whose identity is unknown; one a SIGKILLed run left before a reboot
+# therefore stays until removed by hand (it is inside the 0700 config dir).
 _cc_pidns() { local n; n=$(readlink /proc/self/ns/pid 2>/dev/null); [[ "$n" =~ ^pid:\[[0-9]+\]$ ]] && echo "$n" || echo "?"; }
+_cc_boot() {
+  local b; b=$(head -c 64 /proc/sys/kernel/random/boot_id 2>/dev/null); b=${b%$'\n'}
+  [[ "$b" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] && echo "$b" || echo "?"
+}
 _dry_sweep() {
-  local d pid host ns rest err me_ns
-  me_ns=$(_cc_pidns)
-  [[ -n "${HOSTNAME:-}" && "$me_ns" != "?" ]] || return 0   # this run's own identity unknown: sweep nothing
+  local d pid boot ns rest err me_ns me_boot
+  me_ns=$(_cc_pidns); me_boot=$(_cc_boot)
+  [[ "$me_boot" != "?" && "$me_ns" != "?" ]] || return 0   # this run's own identity unknown: sweep nothing
   for d in "$CONFIG_DIR"/.dry-run.??????; do
     [[ -d "$d" && ! -L "$d" && -O "$d" && -f "$d/owner" && ! -L "$d/owner" && -O "$d/owner" ]] || continue
-    pid=""; host=""; ns=""; rest=""
-    read -r pid host ns rest < <(head -c 256 -- "$d/owner" 2>/dev/null) || :
+    pid=""; boot=""; ns=""; rest=""
+    read -r pid boot ns rest < <(head -c 256 -- "$d/owner" 2>/dev/null) || :
     [[ "$pid" =~ ^[1-9][0-9]{0,9}$ && -z "$rest" ]] || continue
-    [[ "$host" == "$HOSTNAME" && "$ns" == "$me_ns" ]] || continue
+    [[ "$boot" == "$me_boot" && "$ns" == "$me_ns" ]] || continue
     err=$(LC_ALL=C kill -0 "$pid" 2>&1)   # empty when it runs; EPERM's text when it is another user's
     [[ "$err" == *"No such process"* ]] || continue
     rm -rf -- "$d"
