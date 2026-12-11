@@ -226,8 +226,11 @@ _tc_is_ca_file() {
   openssl x509 -noout -in "$1" >/dev/null 2>&1 || return 1
   return 0
 }
-# NO_PROXY from policy: the loopback names always, plus each entry that is an IPv4 address or CIDR, an IPv6 literal, or
-# a dotted DNS name. '*' (which would bypass the forwarder) and anything else (a key has no dot) are dropped (r2).
+# NO_PROXY from policy: the loopback names always, plus each entry that is an IPv4 address or CIDR, an IPv6 literal, a
+# dotted DNS name, or a single lowercase label of at most 32 characters, with or without a leading dot (a bare LAN host
+# such as `familiar`, or `.local`: PR 11 dropped those, so claude reached familiar:8085 through the proxy). '*' (which
+# would bypass the forwarder) and anything else are dropped: a teamclaude client key is tc- + 48 characters, too long
+# for a label here, and a key of another shape with `_` or capitals is not a label at all.
 _tc_no_proxy() {
   local out="localhost,127.0.0.1,::1" e parts=()
   IFS=',' read -r -a parts <<<"$1"   # read, not an unquoted expansion: a '*' entry must not glob
@@ -235,6 +238,7 @@ _tc_no_proxy() {
     case ",$out," in *",$e,"*) continue ;; esac
     if [[ "$e" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ \
        || "$e" =~ ^\.?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ \
+       || "$e" =~ ^\.?[a-z]([a-z0-9-]{0,30}[a-z0-9])?$ \
        || "$e" =~ ^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$ ]]; then
       out="$out,$e"
     fi

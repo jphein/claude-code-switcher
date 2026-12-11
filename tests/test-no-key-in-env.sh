@@ -143,6 +143,15 @@ grep -qx "export NO_PROXY='localhost,127.0.0.1,::1,10.0.0.0/8,.ts.net,fd7a::1'" 
   && ok "NO_PROXY: hosts, CIDRs and dotted names kept; '*' and a dotless token dropped" || bad "NO_PROXY policy ($(grep NO_PROXY= "$(last_env)"))"
 [ -z "$(last_ca)" ] && ok "a real certificate whose path is not teamclaude's CA file (named after the key) is dropped" || bad "a key-named certificate path is dropped (got $(last_ca))"
 rm -rf "$LAST_HOME"
+# The fleet's real NO_PROXY (familiar, 2026-12-11) keeps every entry: LAN hosts are reached by bare name (familiar:8085
+# is the palace daemon) and .local; a dotless entry as long as a client key (tc- + 48) is still dropped.
+FLEET_NP='localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.jphe.in,.realm.watch,.local,familiar,disks,ubox0,nodered,game,katana,gatekeeper,.ts.net,100.64.0.0/10'
+LONGKEY=tc-$(printf 'a%.0s' $(seq 48))
+run_case "mitm, the fleet's real NO_PROXY plus a key-length token" --mitm "" cli "export NO_PROXY='${FLEET_NP},${LONGKEY},Familiar_X'"
+grep -qx "export NO_PROXY='${FLEET_NP}'" "$(last_env)" \
+  && ok "NO_PROXY: every fleet entry kept (bare LAN names, .local); a key-length token and a non-hostname dropped" \
+  || bad "NO_PROXY fleet entries ($(grep NO_PROXY= "$(last_env)"))"
+rm -rf "$LAST_HOME"
 CA_JUNK=1 run_case "mitm, teamclaude-ca.pem with a PEM header but no certificate" --mitm "" cli "$MITM_OUT"
 [ -z "$(last_ca)" ] && ok "a CA file that does not parse as a certificate is dropped" || bad "a non-parsing CA file is dropped (got $(last_ca))"
 rm -rf "$LAST_HOME"
