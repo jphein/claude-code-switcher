@@ -174,7 +174,7 @@ rm -rf "$LAST_HOME"
 run_case "reverse, no CLI and no cache" "" "" none ""; rm -rf "$LAST_HOME"
 # r4: without openssl nothing can parse the CA file, so no CA line is written (fail closed)
 NOSSL=$CAD/nossl-bin; mkdir -p "$NOSSL"
-for f in /usr/bin/* /bin/*; do b=${f##*/}; [ "$b" = openssl ] || [ -e "$NOSSL/$b" ] || ln -s "$f" "$NOSSL/$b"; done
+for f in /usr/bin/* /bin/*; do b=${f##*/}; [ "$b" = openssl ] || [ -e "$NOSSL/$b" ] || [ -L "$NOSSL/$b" ] || ln -s "$f" "$NOSSL/$b"; done
 CC_PATH=$NOSSL run_case "mitm, openssl absent" --mitm "" cli "$MITM_OUT"
 [ -z "$(last_ca)" ] && ok "openssl absent: no CA line (fail closed)" || bad "openssl absent: no CA line (got $(last_ca))"
 rm -rf "$LAST_HOME"
