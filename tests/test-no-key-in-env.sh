@@ -59,10 +59,11 @@ run_case() {
     printf '#!/bin/sh\ncat "%s"\ncat "%s" >&2\nexit %s\n' "$h/cli.out" "$h/cli.err" "$cli_rc" > "$h/bin/teamclaude"
     chmod +x "$h/bin/teamclaude"
   elif [ "$how" = cached ]; then
-    printf '%s\n' "$out_body" > "$h/.config/claude-code/teamclaude.env"; chmod 644 "$h/.config/claude-code/teamclaude.env"
+    printf '%s\n' "$out_body" > "$h/.config/claude-code/teamclaude.env"; chmod "${CACHE_MODE:-644}" "$h/.config/claude-code/teamclaude.env"
   fi   # how=none: no CLI and no cache
   [ -n "$remote" ] && printf '%s\n' "$remote" > "$h/.config/claude-code/teamclaude-remote.env"
   local out; out=$(HOME=$h PATH="$h/bin:${CC_PATH:-/usr/bin:/bin}" CC_AUTO_SOURCE=1 bash "$here/cc" teamclaude $flag 2>&1)
+  printf '%s\n' "$out" > "$h/.out"   # cc's own terminal output (stdout and stderr), for the cases that read it
   local env="$h/.config/claude-code/env.sh"
   if [ ! -s "$env" ]; then bad "$label: env.sh written"; rm -rf "$h"; return; fi
   if grep -qF "$KEY" "$env"; then bad "$label: no client key in env.sh"; else ok "$label: no client key in env.sh"; fi
@@ -90,7 +91,7 @@ run_case() {
   else ok "$label: sourced over a hostile environment, no key, remote or '*' bypass survives"; fi
   if [ -n "$(env -i HOME="$h" PATH=/usr/bin:/bin bash -c '. "$1" 2>&1 >/dev/null' _ "$env")" ]; then
     bad "$label: env.sh sources without errors"; else ok "$label: env.sh sources without errors"; fi
-  if [ "$how" = cli ] && [ "$cli_rc" = 0 ]; then
+  if [ -f "$h/.config/claude-code/teamclaude.env" ]; then   # every path now leaves only a cleaned cache (PR 13 r1)
     if grep -qF "$KEY" "$h/.config/claude-code/teamclaude.env"; then bad "$label: cached teamclaude.env has no key"
     else ok "$label: cached teamclaude.env has no key"; fi
   fi
@@ -143,6 +144,31 @@ grep -qx "export NO_PROXY='localhost,127.0.0.1,::1,10.0.0.0/8,.ts.net,fd7a::1'" 
   && ok "NO_PROXY: hosts, CIDRs and dotted names kept; '*' and a dotless token dropped" || bad "NO_PROXY policy ($(grep NO_PROXY= "$(last_env)"))"
 [ -z "$(last_ca)" ] && ok "a real certificate whose path is not teamclaude's CA file (named after the key) is dropped" || bad "a key-named certificate path is dropped (got $(last_ca))"
 rm -rf "$LAST_HOME"
+# The fleet's real NO_PROXY (familiar, 2026-12-11) keeps every entry: LAN hosts are reached by bare name (familiar:8085
+# is the palace daemon) and .local; a dotless entry as long as a client key (tc- + 48) is still dropped.
+FLEET_NP='localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.jphe.in,.realm.watch,.local,familiar,disks,ubox0,nodered,game,katana,gatekeeper,.ts.net,100.64.0.0/10'
+LONGKEY=tc-$(printf 'a%.0s' $(seq 48))
+run_case "mitm, the fleet's real NO_PROXY plus a key-length token" --mitm "" cli "export NO_PROXY='${FLEET_NP},${LONGKEY},Familiar_X'"
+grep -qx "export NO_PROXY='${FLEET_NP}'" "$(last_env)" \
+  && ok "NO_PROXY: every fleet entry kept (bare LAN names, .local); a key-length token and a non-hostname dropped" \
+  || bad "NO_PROXY fleet entries ($(grep NO_PROXY= "$(last_env)"))"
+rm -rf "$LAST_HOME"
+# xreview 13 r1: a key inside a dotted name (its label fits DNS's 63) and universal CIDRs. Every label is cut at 32
+# characters, an IPv4 entry needs octets <= 255 and a prefix of 8..32. Both the CLI path and the cached path, and the
+# rewritten cache too.
+L32=$(printf 'b%.0s' $(seq 32)); L33=$(printf 'c%.0s' $(seq 33))
+NP_HOSTILE="${LONGKEY}.local,.${LONGKEY}.local,a.${LONGKEY}.jphe.in,0.0.0.0/0,10.0.0.0/7,300.1.1.1,0.0.0.0,${L33},.${L33},${L33}.jphe.in,${L32},.${L32},${L32}.jphe.in,10.1.2.3"
+NP_KEPT="localhost,127.0.0.1,::1,${L32},.${L32},${L32}.jphe.in,10.1.2.3"
+for how in cli cached; do
+  run_case "mitm ($how), key-in-a-dotted-name, universal CIDRs, 32/33 label boundaries" --mitm "" "$how" "export NO_PROXY='${NP_HOSTILE}'"
+  grep -qx "export NO_PROXY='${NP_KEPT}'" "$(last_env)" \
+    && ok "NO_PROXY ($how): a key inside a dotted name, 0.0.0.0/0, /7, octet 300 and 33-char labels dropped; 32 kept" \
+    || bad "NO_PROXY ($how) hostile entries ($(grep NO_PROXY= "$(last_env)"))"
+  if grep -qF "$LONGKEY" "$(last_env)" "$LAST_HOME/.config/claude-code/teamclaude.env"; then bad "($how) the key-shaped label is in env.sh or the cache"
+  else ok "($how) the key-shaped label is in neither env.sh nor the cache"; fi
+  grep -qF '0.0.0.0' "$LAST_HOME/.config/claude-code/teamclaude.env" && bad "($how) the cache keeps 0.0.0.0" || ok "($how) the cache drops 0.0.0.0"
+  rm -rf "$LAST_HOME"
+done
 CA_JUNK=1 run_case "mitm, teamclaude-ca.pem with a PEM header but no certificate" --mitm "" cli "$MITM_OUT"
 [ -z "$(last_ca)" ] && ok "a CA file that does not parse as a certificate is dropped" || bad "a non-parsing CA file is dropped (got $(last_ca))"
 rm -rf "$LAST_HOME"
@@ -155,10 +181,43 @@ run_case "reverse, hostile TEAMCLAUDE_MODEL comment in the cache" "" "" cached "
 $INJ"
 [ -e "$LAST_HOME/PWNED" ] || [ -e PWNED ] && bad "model comment: no code runs" || ok "model comment: no code runs"
 grep -qF "$KEY" "$LAST_HOME/.claude/settings.json" && bad "model comment: not written to settings.json" || ok "model comment: not written to settings.json"
+grep -q 'TEAMCLAUDE_MODEL' "$LAST_HOME/.config/claude-code/teamclaude.env" && bad "a hostile model comment is gone from the rewritten cache" || ok "a hostile model comment is gone from the rewritten cache"
 rm -rf "$LAST_HOME"; rm -f PWNED
 run_case "reverse, valid TEAMCLAUDE_MODEL comment (positive control)" "" "" cached "$REV_OUT
 # TEAMCLAUDE_MODEL=claude-opus-5-5"
 grep -q '"model": "claude-opus-5-5"' "$LAST_HOME/.claude/settings.json" && ok "a valid model id is applied" || bad "a valid model id is applied ($(cat "$LAST_HOME/.claude/settings.json"))"
+grep -qx '# TEAMCLAUDE_MODEL=claude-opus-5-5' "$LAST_HOME/.config/claude-code/teamclaude.env" && ok "a valid model comment survives the cache rewrite" || bad "a valid model comment survives the cache rewrite"
+rm -rf "$LAST_HOME"
+# xreview 13 r2 #1: a key inside a model id ('claude-' + a client key) passes a loose model pattern; every segment of a
+# model id is at most 16 characters, so it is dropped from env.sh, the cache and settings.json, on both paths.
+for how in cli cached; do
+  run_case "reverse ($how), a client key inside the model comment" "" "" "$how" "$REV_OUT
+# TEAMCLAUDE_MODEL=claude-${LONGKEY}"
+  if grep -qF "$LONGKEY" "$(last_env)" "$LAST_HOME/.config/claude-code/teamclaude.env" "$LAST_HOME/.claude/settings.json"; then
+    bad "($how) a key-shaped model id reaches env.sh, the cache or settings.json"
+  else ok "($how) a key-shaped model id reaches neither env.sh, the cache nor settings.json"; fi
+  rm -rf "$LAST_HOME"
+done
+run_case "reverse, a dated model id (positive control)" "" "" cached "$REV_OUT
+# TEAMCLAUDE_MODEL=claude-sonnet-4-5-20250929[1m]"
+grep -q '"model": "claude-sonnet-4-5-20250929\[1m\]"' "$LAST_HOME/.claude/settings.json" && ok "a dated [1m] model id is applied" || bad "a dated [1m] model id is applied ($(cat "$LAST_HOME/.claude/settings.json"))"
+rm -rf "$LAST_HOME"
+# xreview 13 r2 #5: when the cache cannot be replaced (mktemp fails here), the old cache must not stay as it was: it is
+# removed, and env.sh says so.
+mkdir -p "$CAD/failmk"; printf '#!/bin/sh\nexit 1\n' > "$CAD/failmk/mktemp"; chmod +x "$CAD/failmk/mktemp"
+CC_PATH="$CAD/failmk:/usr/bin:/bin" run_case "mitm (cached), the cache cannot be replaced" --mitm "" cached "export NO_PROXY='*,$KEY'
+export HTTPS_PROXY=http://$KEY@remote.example:3443"
+[ -e "$LAST_HOME/.config/claude-code/teamclaude.env" ] && bad "an unreplaceable hostile cache is removed ($(cat "$LAST_HOME/.config/claude-code/teamclaude.env"))" || ok "an unreplaceable hostile cache is removed"
+grep -q 'could not rewrite' "$(last_env)" && ok "env.sh says the cache could not be rewritten" || bad "env.sh says the cache could not be rewritten"
+rm -rf "$LAST_HOME"
+# xreview 13 r3 #1: replacement, removal and emptying all fail (mktemp and rm fail, the file is read-only): env.sh and
+# stderr must say the cache still holds its old content, never that it was removed.
+mkdir -p "$CAD/failall"; cp "$CAD/failmk/mktemp" "$CAD/failall/mktemp"
+printf '#!/bin/sh\ncase "$*" in *teamclaude.env*) exit 1 ;; esac\nexec /bin/rm "$@"\n' > "$CAD/failall/rm"; chmod +x "$CAD/failall/rm"
+CACHE_MODE=444 CC_PATH="$CAD/failall:/usr/bin:/bin" run_case "mitm (cached), the cache can be neither replaced, removed nor emptied" --mitm "" cached "export NO_PROXY='*,.jphe.in'"
+grep -q 'still holds its old content' "$(last_env)" && ok "env.sh says the cache still holds its old content" || bad "env.sh says the cache still holds its old content ($(grep WARNING "$(last_env)"))"
+grep -q 'was removed' "$(last_env)" && bad "env.sh does not claim a removal that did not happen" || ok "env.sh does not claim a removal that did not happen"
+grep -q 'still holds its old content' "$LAST_HOME/.out" && ok "stderr says so too" || bad "stderr says so too"
 rm -rf "$LAST_HOME"
 run_case "mitm, hostile cached env" --mitm "" cached "$HOSTILE"; rm -rf "$LAST_HOME"
 run_case "reverse, hostile cached env" "" "" cached "$HOSTILE"; rm -rf "$LAST_HOME"
