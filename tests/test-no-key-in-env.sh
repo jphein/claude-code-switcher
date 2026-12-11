@@ -90,7 +90,7 @@ run_case() {
   else ok "$label: sourced over a hostile environment, no key, remote or '*' bypass survives"; fi
   if [ -n "$(env -i HOME="$h" PATH=/usr/bin:/bin bash -c '. "$1" 2>&1 >/dev/null' _ "$env")" ]; then
     bad "$label: env.sh sources without errors"; else ok "$label: env.sh sources without errors"; fi
-  if [ "$how" = cli ] && [ "$cli_rc" = 0 ]; then
+  if [ -f "$h/.config/claude-code/teamclaude.env" ]; then   # every path now leaves only a cleaned cache (PR 13 r1)
     if grep -qF "$KEY" "$h/.config/claude-code/teamclaude.env"; then bad "$label: cached teamclaude.env has no key"
     else ok "$label: cached teamclaude.env has no key"; fi
   fi
@@ -186,6 +186,28 @@ run_case "reverse, valid TEAMCLAUDE_MODEL comment (positive control)" "" "" cach
 # TEAMCLAUDE_MODEL=claude-opus-5-5"
 grep -q '"model": "claude-opus-5-5"' "$LAST_HOME/.claude/settings.json" && ok "a valid model id is applied" || bad "a valid model id is applied ($(cat "$LAST_HOME/.claude/settings.json"))"
 grep -qx '# TEAMCLAUDE_MODEL=claude-opus-5-5' "$LAST_HOME/.config/claude-code/teamclaude.env" && ok "a valid model comment survives the cache rewrite" || bad "a valid model comment survives the cache rewrite"
+rm -rf "$LAST_HOME"
+# xreview 13 r2 #1: a key inside a model id ('claude-' + a client key) passes a loose model pattern; every segment of a
+# model id is at most 16 characters, so it is dropped from env.sh, the cache and settings.json, on both paths.
+for how in cli cached; do
+  run_case "reverse ($how), a client key inside the model comment" "" "" "$how" "$REV_OUT
+# TEAMCLAUDE_MODEL=claude-${LONGKEY}"
+  if grep -qF "$LONGKEY" "$(last_env)" "$LAST_HOME/.config/claude-code/teamclaude.env" "$LAST_HOME/.claude/settings.json"; then
+    bad "($how) a key-shaped model id reaches env.sh, the cache or settings.json"
+  else ok "($how) a key-shaped model id reaches neither env.sh, the cache nor settings.json"; fi
+  rm -rf "$LAST_HOME"
+done
+run_case "reverse, a dated model id (positive control)" "" "" cached "$REV_OUT
+# TEAMCLAUDE_MODEL=claude-sonnet-4-5-20250929[1m]"
+grep -q '"model": "claude-sonnet-4-5-20250929\[1m\]"' "$LAST_HOME/.claude/settings.json" && ok "a dated [1m] model id is applied" || bad "a dated [1m] model id is applied ($(cat "$LAST_HOME/.claude/settings.json"))"
+rm -rf "$LAST_HOME"
+# xreview 13 r2 #5: when the cache cannot be replaced (mktemp fails here), the old cache must not stay as it was: it is
+# removed, and env.sh says so.
+mkdir -p "$CAD/failmk"; printf '#!/bin/sh\nexit 1\n' > "$CAD/failmk/mktemp"; chmod +x "$CAD/failmk/mktemp"
+CC_PATH="$CAD/failmk:/usr/bin:/bin" run_case "mitm (cached), the cache cannot be replaced" --mitm "" cached "export NO_PROXY='*,$KEY'
+export HTTPS_PROXY=http://$KEY@remote.example:3443"
+[ -e "$LAST_HOME/.config/claude-code/teamclaude.env" ] && bad "an unreplaceable hostile cache is removed ($(cat "$LAST_HOME/.config/claude-code/teamclaude.env"))" || ok "an unreplaceable hostile cache is removed"
+grep -q 'could not rewrite' "$(last_env)" && ok "env.sh says the cache could not be rewritten" || bad "env.sh says the cache could not be rewritten"
 rm -rf "$LAST_HOME"
 run_case "mitm, hostile cached env" --mitm "" cached "$HOSTILE"; rm -rf "$LAST_HOME"
 run_case "reverse, hostile cached env" "" "" cached "$HOSTILE"; rm -rf "$LAST_HOME"

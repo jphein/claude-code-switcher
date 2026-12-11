@@ -86,7 +86,7 @@ _set_model() {
 import json, os
 p = os.environ["CC_SETTINGS"]
 with open(p) as f: s = json.load(f)
-s["model"] = '''$CC_MODEL'''
+s["model"] = os.environ["CC_MODEL"]
 with open(p, "w") as f: json.dump(s, f, indent=4)
 '
     echo "  ✓ model → ${model}"
@@ -164,16 +164,16 @@ _write_env() {
           [[ $tc_rc -ne 0 ]] && echo "# WARNING: teamclaude env exited ${tc_rc}; this is the fixed loopback form"
           printf '%s\n' "$tc_clean"
           if [[ $tc_rc -eq 0 ]]; then
-            _tc_cache_write "$tc_env" "$tc_clean"
+            _tc_cache_write "$tc_env" "$tc_clean" || :
           elif [[ -f "$tc_env" ]]; then   # kept for the next run, but only its cleaned form (an older cc cached raw output)
-            _tc_cache_write "$tc_env" "$(_tc_env_lines "$tc_mitm" < "$tc_env")"
+            _tc_cache_write "$tc_env" "$(_tc_env_lines "$tc_mitm" < "$tc_env")" || :
           fi
         elif [[ -f "$tc_env" ]]; then
           # The cache is read through the same allowlist, and what is kept on disk is only that cleaned form
           # (xreview PR 13 r1): a hostile or older cache never stays as it was.
           tc_clean=$(_tc_env_lines "$tc_mitm" < "$tc_env")
           printf '%s\n' "$tc_clean"
-          _tc_cache_write "$tc_env" "$tc_clean"
+          _tc_cache_write "$tc_env" "$tc_clean" || :
         else
           echo "# WARNING: teamclaude CLI not found and ${tc_env} missing"
           echo "# Install: cd ~/Projects/teamclaude && npm link"
@@ -224,7 +224,7 @@ _tc_is_ca_file() {
   [[ "$1" =~ ^/[A-Za-z0-9._/-]+$ && -f "$1" ]] || return 1
   [[ "$(head -c 27 "$1" 2>/dev/null)" == "-----BEGIN CERTIFICATE-----" ]] || return 1
   command -v openssl >/dev/null 2>&1 || return 1
-  true
+  openssl x509 -noout -in "$1" >/dev/null 2>&1 || return 1
   return 0
 }
 # NO_PROXY from policy: the loopback names always, plus each entry that is an IPv4 address or CIDR, an IPv6 literal, a
@@ -232,13 +232,21 @@ _tc_is_ca_file() {
 # such as `familiar`, or `.local`: PR 11 dropped those, so claude reached familiar:8085 through the proxy). '*' (which
 # would bypass the forwarder) and anything else are dropped: a teamclaude client key is tc- + 48 characters, too long
 # for a label here, and a key of another shape with `_` or capitals is not a label at all.
-# The teamclaude cache: a private temp file, then rename, so an existing 0644 cache is replaced, never reused; a
-# failed write removes the temp file and leaves the old cache at 0600.
+# A model id from the cache: claude- and hyphen-separated segments of at most 16 characters each, and an optional
+# [1m] (claude-opus-5-5, claude-sonnet-4-5-20250929[1m]). A client key (tc- + 48) never fits a segment (xreview PR 13 r2).
+_tc_model_ok() {
+  [[ "$1" =~ ^claude(-[a-z0-9.]{1,16}){1,6}(\[1m\])?$ ]]
+}
+# The teamclaude cache: a private temp file, then rename, so an existing 0644 cache is replaced, never reused. When it
+# cannot be replaced, the old cache is removed (emptied if even that fails) and env.sh says so: it never stays as it
+# was (xreview PR 13 r2).
 _tc_cache_write() {
   local f=$1 tmp
   tmp=$(mktemp "${f}.XXXXXX") && printf '%s\n' "$2" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$f" && return 0
-  rm -f "${tmp:-}"; [[ -f "$f" ]] && chmod 600 "$f" 2>/dev/null
-  return 0
+  rm -f "${tmp:-}"
+  rm -f "$f" 2>/dev/null || { : > "$f"; chmod 600 "$f"; } 2>/dev/null
+  echo "# WARNING: could not rewrite ${f}; the old cache was removed"
+  return 1
 }
 _tc_no_proxy() {
   local out="localhost,127.0.0.1,::1" e parts=()
@@ -274,13 +282,13 @@ _tc_env_lines() {
         _tc_is_ca_file "$v" && ca=$v ;;
       "export NO_PROXY="*)
         v=${line#export NO_PROXY=}; v=${v#\'}; v=${v%\'}
-        noproxy=$v ;;
+        noproxy=$(_tc_no_proxy "$v") ;;
       "export API_TIMEOUT_MS="*)
         v=${line#export API_TIMEOUT_MS=}
         [[ "$v" =~ ^[0-9]{1,9}$ ]] && timeout=$v ;;
       "# TEAMCLAUDE_MODEL="*)   # a hand-set model in the cache survives its rewrite, only as a valid model id
         v=${line#\# TEAMCLAUDE_MODEL=}
-        [[ "$v" =~ ^claude-[a-z0-9.-]{1,60}(\[1m\])?$ ]] && model=$v ;;
+        _tc_model_ok "$v" && model=$v ;;
     esac
   done
   local f="${CONFIG_DIR}/teamclaude-remote.env"
@@ -738,7 +746,7 @@ case "$CMD" in
     _write_env "$provider"
     tc_model=$(sed -n "s/^#\s*TEAMCLAUDE_MODEL=//p" "${CONFIG_DIR}/teamclaude.env" 2>/dev/null | tail -1)
     # a model id, nothing else: the cache is text a key could sit in (xreview PR 11 r2)
-    [[ "$tc_model" =~ ^claude-[a-z0-9.-]{1,60}(\[1m\])?$ ]] && _set_model "$tc_model"
+    _tc_model_ok "$tc_model" && _set_model "$tc_model"
     echo ""
     echo "  → Switched to teamclaude (${mode_label} :3456)"
     if [[ "${CC_AUTO_SOURCE:-}" != "1" ]]; then
