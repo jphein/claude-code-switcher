@@ -58,11 +58,11 @@ run_case() {
     printf '%s\n' "$out_body" > "$h/cli.out"; printf '%s\n' "$err_body" > "$h/cli.err"
     printf '#!/bin/sh\ncat "%s"\ncat "%s" >&2\nexit %s\n' "$h/cli.out" "$h/cli.err" "$cli_rc" > "$h/bin/teamclaude"
     chmod +x "$h/bin/teamclaude"
-  else
+  elif [ "$how" = cached ]; then
     printf '%s\n' "$out_body" > "$h/.config/claude-code/teamclaude.env"; chmod 644 "$h/.config/claude-code/teamclaude.env"
-  fi
+  fi   # how=none: no CLI and no cache
   [ -n "$remote" ] && printf '%s\n' "$remote" > "$h/.config/claude-code/teamclaude-remote.env"
-  local out; out=$(HOME=$h PATH="$h/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 bash "$here/cc" teamclaude $flag 2>&1)
+  local out; out=$(HOME=$h PATH="$h/bin:${CC_PATH:-/usr/bin:/bin}" CC_AUTO_SOURCE=1 bash "$here/cc" teamclaude $flag 2>&1)
   local env="$h/.config/claude-code/env.sh"
   if [ ! -s "$env" ]; then bad "$label: env.sh written"; rm -rf "$h"; return; fi
   if grep -qF "$KEY" "$env"; then bad "$label: no client key in env.sh"; else ok "$label: no client key in env.sh"; fi
@@ -165,6 +165,18 @@ run_case "reverse, hostile cached env" "" "" cached "$HOSTILE"; rm -rf "$LAST_HO
 run_case "mitm, key on the CLI's stderr" --mitm "" cli "$MITM_OUT" "teamclaude env: cannot reach http://$KEY@remote.example:3443"; rm -rf "$LAST_HOME"
 run_case "mitm, CLI fails with a key on stderr" --mitm "$R1" cli "" "error: proxy http://$KEY@10.0.6.107:3443 refused" 3
 grep -q 'teamclaude env exited 3' "$(last_env)" && ok "failing CLI: env.sh names the failure" || bad "failing CLI: env.sh names the failure"
+rm -rf "$LAST_HOME"
+
+# r4: no CLI and no cache still writes the fixed block and its unsets (run_case sources it over a hostile env)
+run_case "mitm, no CLI and no cache" --mitm "" none ""
+grep -q 'teamclaude CLI not found' "$(last_env)" && ok "no CLI, no cache: env.sh says so" || bad "no CLI, no cache: env.sh says so"
+rm -rf "$LAST_HOME"
+run_case "reverse, no CLI and no cache" "" "" none ""; rm -rf "$LAST_HOME"
+# r4: without openssl nothing can parse the CA file, so no CA line is written (fail closed)
+NOSSL=$CAD/nossl-bin; mkdir -p "$NOSSL"
+for f in /usr/bin/* /bin/*; do b=${f##*/}; [ "$b" = openssl ] || [ -e "$NOSSL/$b" ] || ln -s "$f" "$NOSSL/$b"; done
+CC_PATH=$NOSSL run_case "mitm, openssl absent" --mitm "" cli "$MITM_OUT"
+[ -z "$(last_ca)" ] && ok "openssl absent: no CA line (fail closed)" || bad "openssl absent: no CA line (got $(last_ca))"
 rm -rf "$LAST_HOME"
 
 # cc check: the teamclaude probe is local, ignores ~/.curlrc and the proxy env, and sends no key

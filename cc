@@ -177,6 +177,7 @@ _write_env() {
           echo "# WARNING: teamclaude CLI not found and ${tc_env} missing"
           echo "# Install: cd ~/Projects/teamclaude && npm link"
           echo "# Then: cc setup-teamclaude"
+          _tc_env_lines "$tc_mitm" < /dev/null   # the fixed block and its unsets still apply (xreview PR 11 r4)
         fi
         ;;
       ollama)
@@ -211,7 +212,8 @@ TC_LOOPBACK_PORT=3456
 # its shape alone (xreview PR 11 r2).
 # r3: the path must also be one of teamclaude's own CA files in the user's config dir (teamclaude-ca.pem, the MITM
 # CA; teamclaude-ca-bundle.pem, MITM + TLS-listener CAs), so no part of it is free text from the CLI, the cache or
-# remote.env; and with openssl present the file must parse as an X.509 certificate.
+# remote.env; and the file must parse as an X.509 certificate. r4: without openssl nothing can parse it, so no CA
+# line is written (fail closed; claude then trusts only its own roots and a MITM proxy's TLS fails loudly).
 _tc_is_ca_file() {
   local cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
   case "$1" in
@@ -220,7 +222,8 @@ _tc_is_ca_file() {
   esac
   [[ "$1" =~ ^/[A-Za-z0-9._/-]+$ && -f "$1" ]] || return 1
   [[ "$(head -c 27 "$1" 2>/dev/null)" == "-----BEGIN CERTIFICATE-----" ]] || return 1
-  if command -v openssl >/dev/null 2>&1; then openssl x509 -noout -in "$1" >/dev/null 2>&1 || return 1; fi
+  command -v openssl >/dev/null 2>&1 || return 1
+  openssl x509 -noout -in "$1" >/dev/null 2>&1 || return 1
   return 0
 }
 # NO_PROXY from policy: the loopback names always, plus each entry that is an IPv4 address or CIDR, an IPv6 literal, or
