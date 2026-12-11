@@ -59,10 +59,11 @@ run_case() {
     printf '#!/bin/sh\ncat "%s"\ncat "%s" >&2\nexit %s\n' "$h/cli.out" "$h/cli.err" "$cli_rc" > "$h/bin/teamclaude"
     chmod +x "$h/bin/teamclaude"
   elif [ "$how" = cached ]; then
-    printf '%s\n' "$out_body" > "$h/.config/claude-code/teamclaude.env"; chmod 644 "$h/.config/claude-code/teamclaude.env"
+    printf '%s\n' "$out_body" > "$h/.config/claude-code/teamclaude.env"; chmod "${CACHE_MODE:-644}" "$h/.config/claude-code/teamclaude.env"
   fi   # how=none: no CLI and no cache
   [ -n "$remote" ] && printf '%s\n' "$remote" > "$h/.config/claude-code/teamclaude-remote.env"
   local out; out=$(HOME=$h PATH="$h/bin:${CC_PATH:-/usr/bin:/bin}" CC_AUTO_SOURCE=1 bash "$here/cc" teamclaude $flag 2>&1)
+  printf '%s\n' "$out" > "$h/.out"   # cc's own terminal output (stdout and stderr), for the cases that read it
   local env="$h/.config/claude-code/env.sh"
   if [ ! -s "$env" ]; then bad "$label: env.sh written"; rm -rf "$h"; return; fi
   if grep -qF "$KEY" "$env"; then bad "$label: no client key in env.sh"; else ok "$label: no client key in env.sh"; fi
@@ -208,6 +209,15 @@ CC_PATH="$CAD/failmk:/usr/bin:/bin" run_case "mitm (cached), the cache cannot be
 export HTTPS_PROXY=http://$KEY@remote.example:3443"
 [ -e "$LAST_HOME/.config/claude-code/teamclaude.env" ] && bad "an unreplaceable hostile cache is removed ($(cat "$LAST_HOME/.config/claude-code/teamclaude.env"))" || ok "an unreplaceable hostile cache is removed"
 grep -q 'could not rewrite' "$(last_env)" && ok "env.sh says the cache could not be rewritten" || bad "env.sh says the cache could not be rewritten"
+rm -rf "$LAST_HOME"
+# xreview 13 r3 #1: replacement, removal and emptying all fail (mktemp and rm fail, the file is read-only): env.sh and
+# stderr must say the cache still holds its old content, never that it was removed.
+mkdir -p "$CAD/failall"; cp "$CAD/failmk/mktemp" "$CAD/failall/mktemp"
+printf '#!/bin/sh\ncase "$*" in *teamclaude.env*) exit 1 ;; esac\nexec /bin/rm "$@"\n' > "$CAD/failall/rm"; chmod +x "$CAD/failall/rm"
+CACHE_MODE=444 CC_PATH="$CAD/failall:/usr/bin:/bin" run_case "mitm (cached), the cache can be neither replaced, removed nor emptied" --mitm "" cached "export NO_PROXY='*,.jphe.in'"
+grep -q 'still holds its old content' "$(last_env)" && ok "env.sh says the cache still holds its old content" || bad "env.sh says the cache still holds its old content ($(grep WARNING "$(last_env)"))"
+grep -q 'was removed' "$(last_env)" && bad "env.sh does not claim a removal that did not happen" || ok "env.sh does not claim a removal that did not happen"
+grep -q 'still holds its old content' "$LAST_HOME/.out" && ok "stderr says so too" || bad "stderr says so too"
 rm -rf "$LAST_HOME"
 run_case "mitm, hostile cached env" --mitm "" cached "$HOSTILE"; rm -rf "$LAST_HOME"
 run_case "reverse, hostile cached env" "" "" cached "$HOSTILE"; rm -rf "$LAST_HOME"

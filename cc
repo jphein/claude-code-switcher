@@ -238,14 +238,23 @@ _tc_model_ok() {
   [[ "$1" =~ ^claude(-[a-z0-9.]{1,16}){1,6}(\[1m\])?$ ]]
 }
 # The teamclaude cache: a private temp file, then rename, so an existing 0644 cache is replaced, never reused. When it
-# cannot be replaced, the old cache is removed (emptied if even that fails) and env.sh says so: it never stays as it
-# was (xreview PR 13 r2).
+# cannot be replaced, the old cache is removed, or emptied if that fails (xreview PR 13 r2); when permissions allow
+# neither, env.sh and stderr say it still holds its old content (r3). env.sh and stderr name what happened.
 _tc_cache_write() {
   local f=$1 tmp
   tmp=$(mktemp "${f}.XXXXXX") && printf '%s\n' "$2" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$f" && return 0
   rm -f "${tmp:-}"
-  rm -f "$f" 2>/dev/null || { : > "$f"; chmod 600 "$f"; } 2>/dev/null
-  echo "# WARNING: could not rewrite ${f}; the old cache was removed"
+  local what
+  if rm -f "$f" 2>/dev/null && [[ ! -e "$f" ]]; then
+    what="the old cache was removed"
+  elif { : > "$f"; } 2>/dev/null; then
+    chmod 600 "$f" 2>/dev/null; what="the old cache was emptied"
+  else   # say so where it is seen, never claim a cleanup that did not happen (xreview PR 13 r3)
+    chmod 600 "$f" 2>/dev/null
+    what="it could not be removed or emptied and still holds its old content: remove it by hand"
+  fi
+  echo "# WARNING: could not rewrite ${f}; ${what}"
+  echo "cc: WARNING: could not rewrite ${f}; ${what}" >&2
   return 1
 }
 _tc_no_proxy() {
