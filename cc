@@ -41,9 +41,11 @@ fi
 if [[ $CC_DRY -eq 1 && ( $_cc_writes == x || $CMD == usage ) ]]; then
   echo "cc: --dry-run is not supported for '${CMD}' (the switch commands, teamclaude, ollama and account NAME take it)" >&2; exit 2
 fi
+_cc_dry_asked=$CC_DRY
 [[ $CC_DRY -eq 1 && $_cc_writes == 1 ]] || CC_DRY=0   # on a read-only command a dry run is the command itself
 _cc_failed=0                                         # set by any write that fails; the run then exits 1, no JSON
-[[ $CC_DRY -eq 1 ]] || mkdir -p "$CONFIG_DIR"        # a dry run writes nothing outside its sandbox, not even this
+# Any --dry-run writes nothing outside a sandbox, not even this dir, on a read-only command too (xreview #15 r2 #2).
+[[ $_cc_dry_asked -eq 1 ]] || mkdir -p "$CONFIG_DIR"
 
 # ── Model IDs per provider ───────────────────────────────────────────────────
 _opus_model() {
@@ -162,6 +164,9 @@ _write_env() {
         # (xreview #15 r1 #3): sourcing ran whatever the file held, in this process and in a dry run. A value in the
         # file wins over the same variable already in the environment, as it did when the file was sourced.
         local f_res f_url f_key
+        if [[ -f "${CONFIG_DIR}/foundry.env" && ! -r "${CONFIG_DIR}/foundry.env" ]]; then
+          echo "cc: foundry.env is not readable" >&2; _cc_failed=1
+        fi
         f_res=$(_foundry_get ANTHROPIC_FOUNDRY_RESOURCE); f_res=${f_res:-${ANTHROPIC_FOUNDRY_RESOURCE:-}}
         # setup-foundry saves a URL as ANTHROPIC_FOUNDRY_BASE_URL; AZURE_FOUNDRY_ENDPOINT is the older name
         f_url=$(_foundry_get ANTHROPIC_FOUNDRY_BASE_URL); [[ -n "$f_url" ]] || f_url=$(_foundry_get AZURE_FOUNDRY_ENDPOINT)
@@ -174,13 +179,14 @@ _write_env() {
         elif [[ -n "$f_url" ]]; then
           printf 'export ANTHROPIC_FOUNDRY_BASE_URL=%q\n' "$f_url"
         fi
-        [[ -n "$f_key" ]] && printf 'export ANTHROPIC_FOUNDRY_API_KEY=%q\n' "$f_key"
+        # no key is a supported setup (Entra ID / Azure AD): an absent key is not a failure (xreview #15 r2 #1)
+        if [[ -n "$f_key" ]]; then printf 'export ANTHROPIC_FOUNDRY_API_KEY=%q\n' "$f_key"; fi
         ;;
       direct)
         # Source saved API key if available
         local direct_env="${CONFIG_DIR}/direct.env"
         if [[ -f "$direct_env" ]]; then
-          cat "$direct_env"
+          cat "$direct_env" || _cc_failed=1   # an unreadable key file fails the switch, not a keyless env.sh
         fi
         ;;
       teams)
@@ -232,6 +238,7 @@ _write_env() {
         echo "export ANTHROPIC_DEFAULT_HAIKU_MODEL=$(_ollama_haiku_model)"
         ;;
     esac
+    :   # the group's status is the redirect's, never its last optional line's (xreview #15 r2 #1)
   } > "$ENV_FILE" || _cc_failed=1
   chmod 600 "$ENV_FILE" 2>/dev/null || _cc_failed=1
 }
@@ -836,15 +843,17 @@ _dry_setup() {
 }
 
 # A sandbox is swept only when it is provably one of cc's and its run is gone (xreview #15 r1 #4): the exact mktemp
-# name shape, a real directory (no link), an owner file naming a pid that no longer runs. A directory without an owner
-# file, of another name shape, or whose pid runs (even a reused one) is left alone; no age is trusted.
+# name shape, a real directory (no link) owned by this user, an owner file (no link, ours) naming a pid for which the
+# kernel answers "no such process". A pid that runs (even a reused one) or that cannot be signalled (another user's:
+# EPERM, xreview #15 r2 #4) keeps it, as does any other doubt; no age is trusted.
 _dry_sweep() {
-  local d pid
+  local d pid err
   for d in "$CONFIG_DIR"/.dry-run.??????; do
-    [[ -d "$d" && ! -L "$d" && -f "$d/owner" && ! -L "$d/owner" ]] || continue
+    [[ -d "$d" && ! -L "$d" && -O "$d" && -f "$d/owner" && ! -L "$d/owner" && -O "$d/owner" ]] || continue
     pid=$(head -c 16 -- "$d/owner" 2>/dev/null); pid=${pid%$'\n'}
     [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || continue
-    kill -0 "$pid" 2>/dev/null && continue
+    err=$(LC_ALL=C kill -0 "$pid" 2>&1)   # empty when it runs; EPERM's text when it is another user's
+    [[ "$err" == *"No such process"* ]] || continue
     rm -rf -- "$d"
   done
 }
@@ -990,7 +999,7 @@ export OLLAMA_OPUS_MODEL="${2}"
 export OLLAMA_SONNET_MODEL="${2}"
 export OLLAMA_HAIKU_MODEL="${2}"
 EOF
-        chmod 600 "$ollama_env"
+        chmod 600 "$ollama_env" || _cc_failed=1
       fi
     fi
     ollama_model=$(_ollama_default_model)
@@ -1222,8 +1231,12 @@ EOF
     # Write CLAUDE_CONFIG_DIR into env.sh: every earlier export of it is dropped and one is appended, quoted, never
     # through sed. The `unset CLAUDE_CONFIG_DIR` line _write_env writes is not an export: an older cc took it for one
     # and appended nothing, so the switch did nothing (xreview #15 r1 #7).
+    # A failed read of env.sh fails the switch: grep's 1 means no line was kept, 2 an error; an error must not leave
+    # env.sh holding only the account line (xreview #15 r2 #3).
     if _acct_tmp=$(mktemp "${ENV_FILE}.XXXXXX"); then
-      if { [[ -f "$ENV_FILE" ]] && grep -v '^export CLAUDE_CONFIG_DIR=' "$ENV_FILE"; printf 'export CLAUDE_CONFIG_DIR=%q\n' "$acct_dir"; } > "$_acct_tmp" \
+      _g=1
+      if [[ -e "$ENV_FILE" ]]; then grep -v '^export CLAUDE_CONFIG_DIR=' -- "$ENV_FILE" > "$_acct_tmp"; _g=$?; fi
+      if [[ $_g -le 1 ]] && printf 'export CLAUDE_CONFIG_DIR=%q\n' "$acct_dir" >> "$_acct_tmp" \
          && chmod 600 "$_acct_tmp" && mv -f -- "$_acct_tmp" "$ENV_FILE"; then :
       else rm -f -- "$_acct_tmp"; _cc_failed=1; fi
     else

@@ -134,7 +134,8 @@ check "a failed report exits non-zero and says so" '[ $RC -ne 0 ] && grep -q "re
 echo "the sweep takes only cc's own sandboxes whose run is gone (xreview #15 r1 #4)"
 fresh_home; C="$H/.config/claude-code"
 sleep 0 & dead=$!; wait "$dead"
-mkdir -p "$C/.dry-run.dead01" "$C/.dry-run.live01" "$C/.dry-run.noown1" "$C/.dry-run.archive" "$C/.dry-run.badpid"
+mkdir -p "$C/.dry-run.dead01" "$C/.dry-run.live01" "$C/.dry-run.noown1" "$C/.dry-run.archive" "$C/.dry-run.badpid" "$C/.dry-run.pid001"
+echo 1 > "$C/.dry-run.pid001/owner"
 echo "$dead" > "$C/.dry-run.dead01/owner"; echo "$$" > "$C/.dry-run.live01/owner"; echo "$dead" > "$C/.dry-run.archive/owner"
 echo 'x; rm -rf ~' > "$C/.dry-run.badpid/owner"
 touch -d '2 days ago' "$C"/.dry-run.*
@@ -144,6 +145,7 @@ check "a sandbox whose run is alive is kept, however old" '[ -d "$C/.dry-run.liv
 check "a directory without an owner file is kept" '[ -d "$C/.dry-run.noown1" ]'
 check "a directory of another name shape is kept" '[ -d "$C/.dry-run.archive" ]'
 check "an owner file that is not a pid is kept" '[ -d "$C/.dry-run.badpid" ]'
+check "a pid that runs as another user (pid 1) is kept (xreview #15 r2 #4)" '[ -d "$C/.dry-run.pid001" ]'
 
 echo "no config entry can collide with the settings copy (xreview #15 r1 #1)"
 fresh_home; C="$H/.config/claude-code"
@@ -184,6 +186,10 @@ run --dry-run direct
 check "dry run: exit 0, no ~/.config/claude-code made" '[ $RC -eq 0 ] && [ ! -e "$H/.config/claude-code" ]'
 run --dry-run setup-direct
 check "refused dry run: no ~/.config/claude-code made" '[ $RC -eq 2 ] && [ ! -e "$H/.config/claude-code" ]'
+for c in status version account; do
+  run "$c" --dry-run
+  check "read-only $c --dry-run: exit 0, no ~/.config/claude-code made (xreview #15 r2 #2)" '[ $RC -eq 0 ] && [ ! -e "$H/.config/claude-code" ]'
+done
 
 echo "a failed write fails the switch, with no JSON and no plan (xreview #15 r1 #6)"
 fresh_home; echo '{not json' > "$H/.claude/settings.json"
@@ -198,6 +204,36 @@ if [ "$(id -u)" != 0 ]; then
 else
   echo "  SKIP  the unwritable-file case needs an unprivileged user"
 fi
+
+echo "foundry with no key (Entra ID) is a supported setup (xreview #15 r2 #1)"
+fresh_home; printf 'export ANTHROPIC_FOUNDRY_RESOURCE="my-resource"\n' > "$H/.config/claude-code/foundry.env"
+run foundry --json
+check "exit 0, JSON, resource in env.sh, no key line" '[ $RC -eq 0 ] && valid_json && grep -qx "export ANTHROPIC_FOUNDRY_RESOURCE=my-resource" "$H/.config/claude-code/env.sh" && ! grep -q ANTHROPIC_FOUNDRY_API_KEY= "$H/.config/claude-code/env.sh"'
+
+if [ "$(id -u)" != 0 ]; then
+  echo "an unreadable file fails the switch, never a half-written env.sh (xreview #15 r2 #3)"
+  fresh_home; E="$H/.config/claude-code/env.sh"; cp "$E" "$H/env.orig"; chmod 000 "$E"
+  run account team2 --json
+  check "account: exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+  chmod 600 "$E"
+  check "account: env.sh keeps its provider lines" 'cmp -s "$E" "$H/env.orig"'
+  chmod 000 "$E"; run --dry-run account team2
+  check "account dry run: exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+  chmod 600 "$E"
+  fresh_home; chmod 000 "$H/.config/claude-code/direct.env"
+  run direct --json
+  check "direct with an unreadable direct.env: exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+  fresh_home; printf 'export ANTHROPIC_FOUNDRY_API_KEY="%s"\n' "$SECRET" > "$H/.config/claude-code/foundry.env"; chmod 000 "$H/.config/claude-code/foundry.env"
+  run foundry --json
+  check "foundry with an unreadable foundry.env: exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+else
+  echo "  SKIP  the unreadable-file cases need an unprivileged user"
+fi
+
+echo "a failed ollama.env chmod fails the switch (xreview #15 r2 #5)"
+fresh_home; printf '#!/bin/sh\ncase "$*" in *ollama.env*) exit 1 ;; esac\nexec /bin/chmod "$@"\n' > "$H/bin/chmod"; chmod +x "$H/bin/chmod"
+run ollama mymodel --json
+check "exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
 
 echo "account NAME after a provider switch exports the account (xreview #15 r1 #7)"
 fresh_home; run direct; before=$(snap)
