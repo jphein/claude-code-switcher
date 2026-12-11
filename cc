@@ -1,14 +1,55 @@
 #!/usr/bin/env bash
 # cc — Claude Code backend & model switcher
 # Commands: teams | teamclaude [--mitm] | direct | bedrock | vertex | foundry | ollama [MODEL] | opus | opus45 | sonnet | sonnet45 | haiku | check | status | setup-* | help
+# Flags, anywhere in the arguments: --json (one JSON object on stdout, the human text on stderr) and --dry-run (a
+# command that writes runs against a sandbox and reports what it would change, by name only; nothing else is written).
+CC_VERSION=1.1.0
 
 CONFIG_DIR="${HOME}/.config/claude-code"
 ACTIVE_FILE="${CONFIG_DIR}/active-backend"
 ENV_FILE="${CONFIG_DIR}/env.sh"
 SETTINGS="${HOME}/.claude/settings.json"
 GCLOUD=$(command -v gcloud 2>/dev/null || echo "${HOME}/google-cloud-sdk/bin/gcloud")
+CC_REAL_CONFIG_DIR=$CONFIG_DIR   # account paths resolve here, also in a dry run
 
-mkdir -p "$CONFIG_DIR"
+# ── Global flags ──────────────────────────────────────────────────────────────
+# --json and --dry-run are taken out wherever they stand, so a subcommand's own arguments keep their places
+# (cc teamclaude --dry-run --mitm is cc teamclaude --mitm, dry).
+CC_JSON=0; CC_DRY=0; _cc_args=()
+for _a in "$@"; do
+  case "$_a" in
+    --json) CC_JSON=1 ;;
+    --dry-run) CC_DRY=1 ;;
+    *) _cc_args+=("$_a") ;;
+  esac
+done
+set -- "${_cc_args[@]}"
+CMD="${1:-status}"
+
+# Which commands take which flag. Writers: every switch. Read-only: status, version, account (list), usage (its own
+# --json). Anything else (setup-* prompt and write keys; check/scan may bill) refuses the flag it cannot honour.
+# All of this runs before anything is written (xreview #15 r1 #5).
+case "$CMD" in
+  teams|direct|bedrock|vertex|foundry|teamclaude|ollama|opus|opus45|sonnet|sonnet45|haiku) _cc_writes=1 ;;
+  account) [[ -n "${2:-}" ]] && _cc_writes=1 || _cc_writes=0 ;;
+  status|version|usage) _cc_writes=0 ;;
+  *) _cc_writes=x ;;
+esac
+if [[ $CC_JSON -eq 1 && ( $_cc_writes == x || $CMD == account && $_cc_writes -eq 0 ) ]]; then
+  echo "cc: --json is not supported for '${CMD}' (status, version, usage and the switch commands take it)" >&2; exit 2
+fi
+if [[ $CC_DRY -eq 1 && ( $_cc_writes == x || $CMD == usage ) ]]; then
+  echo "cc: --dry-run is not supported for '${CMD}' (the switch commands, teamclaude, ollama and account NAME take it)" >&2; exit 2
+fi
+_cc_dry_asked=$CC_DRY
+[[ $CC_DRY -eq 1 && $_cc_writes == 1 ]] || CC_DRY=0   # on a read-only command a dry run is the command itself
+_cc_failed=0                                         # set by any write that fails; the run then exits 1, no JSON
+# Any --dry-run writes nothing outside a sandbox, not even this dir, on a read-only command too (xreview #15 r2 #2). A
+# read-only command (status, version, usage, the account listing) never makes it either, and a command that writes
+# stops here when it cannot be made, before anything reports success (xreview #15 r9 #2).
+if [[ $_cc_dry_asked -ne 1 && $_cc_writes != 0 ]]; then
+  mkdir -p "$CONFIG_DIR" 2>/dev/null || { echo "cc: cannot make ${CONFIG_DIR}" >&2; exit 1; }
+fi
 
 # ── Model IDs per provider ───────────────────────────────────────────────────
 _opus_model() {
@@ -65,6 +106,25 @@ _ollama_var() {
   echo "$default"
 }
 
+# _url_shown URL: the URL as it may be printed: its scheme and host only. user:password@, the path (a proxy's secret
+# prefix: xreview #15 r12 #2), the query and the fragment can each carry a credential (r3 #5), so none is shown; a
+# path is marked "/...", and a URL whose host cannot be told apart safely is shown as "(hidden)". env.sh gets it whole.
+_url_shown() {
+  local u="${1%%[?#]*}" pre=""
+  # Only a LEADING scheme:// or bare // is kept (xreview #15 r4 #1, r5 #1): a // later in the path is not a prefix, so
+  # a scheme-less u:pw@host/a//b is hidden too.
+  if [[ $u =~ ^([A-Za-z][A-Za-z0-9+.-]*:)?// ]]; then pre="${BASH_REMATCH[0]}"; u="${u#"$pre"}"; fi
+  # The authority is split from the path FIRST (xreview #15 r13 #1: an @ in a path made the last-@ rule promote the
+  # path into the shown host). An @ in the path makes the split ambiguous (a password with a raw /), so the whole URL
+  # is hidden; so is any host that is not a plain name, IPv4 or [IPv6], with an optional port. In doubt, nothing shown.
+  local auth="${u%%/*}" path ui="" re='^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?$'
+  path="${u#"$auth"}"
+  if [[ $path == *@* ]]; then printf '%s(hidden)\n' "$pre"; return; fi
+  if [[ $auth == *@* ]]; then ui="***@"; auth="${auth##*@}"; fi
+  [[ $auth =~ $re ]] || { printf '%s(hidden)\n' "$pre"; return; }
+  printf '%s%s%s%s\n' "$pre" "$ui" "$auth" "${path:+/...}"
+}
+
 _ollama_default_model()  { _ollama_var OLLAMA_MODEL "qwen3-coder"; }
 _ollama_url()            { _ollama_var OLLAMA_URL "http://localhost:11434"; }
 _ollama_opus_model()     { _ollama_var OLLAMA_OPUS_MODEL "$(_ollama_default_model)"; }
@@ -82,21 +142,39 @@ _set_model() {
   local model="$1"
   if [[ -f "$SETTINGS" ]]; then
     # The path and the model reach Python as data (environment), never spliced into its source (xreview PR 11 r2).
-    CC_SETTINGS="$SETTINGS" CC_MODEL="$model" python3 -c '
+    if CC_SETTINGS="$SETTINGS" CC_MODEL="$model" python3 -c '
 import json, os
 p = os.environ["CC_SETTINGS"]
 with open(p) as f: s = json.load(f)
 s["model"] = os.environ["CC_MODEL"]
 with open(p, "w") as f: json.dump(s, f, indent=4)
-'
-    echo "  ✓ model → ${model}"
+' 2>/dev/null; then
+      echo "  ✓ model → ${model}"
+    else
+      # (xreview #15 r1 #6) a settings file that is not JSON, or cannot be written, fails the switch
+      echo "  ✗ could not write the model to ${SETTINGS} (not JSON, or not writable)" >&2
+      _cc_failed=1; return 1
+    fi
   else
     echo "  ⚠ ${SETTINGS} not found — set model manually with /model in Claude Code"
   fi
 }
 
 _write_env() {
-  local provider="$1"
+  local provider="$1" body
+  # The body is built first, then written by one checked printf (xreview #15 r3 #1): a group redirected to the file
+  # returns its LAST line's status, so an earlier failed write (ENOSPC, EFBIG) went unseen. A body whose sources could
+  # not be read is not written at all, and the env.sh already there stays.
+  if ! body=$(_env_body "$provider"); then _cc_failed=1; return 1; fi
+  # a write that failed leaves the file's mode alone too (a read-only env.sh stays read-only)
+  printf '%s\n' "$body" > "$ENV_FILE" || { _cc_failed=1; return 1; }
+  chmod 600 "$ENV_FILE" 2>/dev/null || _cc_failed=1
+}
+
+# _env_body PROVIDER: env.sh's text on stdout; status 1 when a file it needs could not be read. It runs in a command
+# substitution, so it reports failure by its status, never through _cc_failed.
+_env_body() {
+  local provider="$1" bad=0
   {
     echo "# Claude Code active backend: ${provider} ($(date '+%Y-%m-%d %H:%M'))"
     echo "unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN"
@@ -112,36 +190,42 @@ _write_env() {
         ;;
       vertex)
         local proj
-        proj=$("$GCLOUD" config get-value project 2>/dev/null || echo "YOUR_PROJECT")
+        # A dry run never runs gcloud (xreview #15 r3 #2): gcloud writes logs and caches under its own config dir,
+        # outside the sandbox. The dry-run report shows names only, so the project's value is not needed there.
+        if [[ $CC_DRY -eq 1 ]]; then proj="YOUR_PROJECT"
+        else proj=$("$GCLOUD" config get-value project 2>/dev/null || echo "YOUR_PROJECT"); fi
         echo "export CLAUDE_CODE_USE_VERTEX=1"
         echo "export CLOUD_ML_REGION=us-east5"
         echo "export ANTHROPIC_VERTEX_PROJECT_ID=${proj}"
         ;;
       foundry)
-        # Azure AI Foundry — use official CLAUDE_CODE_USE_FOUNDRY mode
-        local foundry_env="${CONFIG_DIR}/foundry.env"
-        if [[ -f "$foundry_env" ]]; then
-          # shellcheck disable=SC1090
-          source "$foundry_env"
+        # Azure AI Foundry — use official CLAUDE_CODE_USE_FOUNDRY mode. foundry.env is read as data, never sourced
+        # (xreview #15 r1 #3): sourcing ran whatever the file held, in this process and in a dry run. A value in the
+        # file wins over the same variable already in the environment, as it did when the file was sourced.
+        local f_res f_url f_key
+        if [[ -f "${CONFIG_DIR}/foundry.env" && ! -r "${CONFIG_DIR}/foundry.env" ]]; then
+          echo "cc: foundry.env is not readable" >&2; bad=1
         fi
+        f_res=$(_foundry_get ANTHROPIC_FOUNDRY_RESOURCE); f_res=${f_res:-${ANTHROPIC_FOUNDRY_RESOURCE:-}}
+        # setup-foundry saves a URL as ANTHROPIC_FOUNDRY_BASE_URL; AZURE_FOUNDRY_ENDPOINT is the older name
+        f_url=$(_foundry_get ANTHROPIC_FOUNDRY_BASE_URL); [[ -n "$f_url" ]] || f_url=$(_foundry_get AZURE_FOUNDRY_ENDPOINT)
+        f_url=${f_url:-${ANTHROPIC_FOUNDRY_BASE_URL:-${AZURE_FOUNDRY_ENDPOINT:-}}}
+        f_key=$(_foundry_get ANTHROPIC_FOUNDRY_API_KEY); [[ -n "$f_key" ]] || f_key=$(_foundry_get AZURE_ANTHROPIC_API_KEY)
+        f_key=${f_key:-${ANTHROPIC_FOUNDRY_API_KEY:-${AZURE_ANTHROPIC_API_KEY:-}}}
         echo "export CLAUDE_CODE_USE_FOUNDRY=1"
-        if [[ -n "${ANTHROPIC_FOUNDRY_RESOURCE:-}" ]]; then
-          echo "export ANTHROPIC_FOUNDRY_RESOURCE=${ANTHROPIC_FOUNDRY_RESOURCE}"
-        elif [[ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ]]; then
-          echo "export ANTHROPIC_FOUNDRY_BASE_URL=${AZURE_FOUNDRY_ENDPOINT}"
+        if [[ -n "$f_res" ]]; then
+          printf 'export ANTHROPIC_FOUNDRY_RESOURCE=%q\n' "$f_res"
+        elif [[ -n "$f_url" ]]; then
+          printf 'export ANTHROPIC_FOUNDRY_BASE_URL=%q\n' "$f_url"
         fi
-        if [[ -n "${ANTHROPIC_FOUNDRY_API_KEY:-}" ]]; then
-          echo "export ANTHROPIC_FOUNDRY_API_KEY=${ANTHROPIC_FOUNDRY_API_KEY}"
-        elif [[ -n "${AZURE_ANTHROPIC_API_KEY:-}" ]]; then
-          # Legacy: migrate old env var name
-          echo "export ANTHROPIC_FOUNDRY_API_KEY=${AZURE_ANTHROPIC_API_KEY}"
-        fi
+        # no key is a supported setup (Entra ID / Azure AD): an absent key is not a failure (xreview #15 r2 #1)
+        if [[ -n "$f_key" ]]; then printf 'export ANTHROPIC_FOUNDRY_API_KEY=%q\n' "$f_key"; fi
         ;;
       direct)
         # Source saved API key if available
         local direct_env="${CONFIG_DIR}/direct.env"
         if [[ -f "$direct_env" ]]; then
-          cat "$direct_env"
+          cat "$direct_env" || bad=1   # an unreadable key file fails the switch, not a keyless env.sh
         fi
         ;;
       teams)
@@ -158,6 +242,8 @@ _write_env() {
         if command -v teamclaude &>/dev/null; then
           # The CLI's output is data: only allowlisted values are read from it (_tc_env_lines). Its stderr is
           # dropped, not relayed, so a diagnostic that names a proxy URL or key never reaches the terminal.
+          # A dry run runs this too, and it is the only outside command a dry run runs: `teamclaude env` only reads
+          # (envCommand → loadConfig, a readFile; teamclaude src/index.js), and its output is what makes the plan true.
           local tc_raw tc_rc
           tc_raw=$(teamclaude env $tc_mitm 2>/dev/null); tc_rc=$?
           tc_clean=$(printf '%s\n' "$tc_raw" | _tc_env_lines "$tc_mitm")
@@ -183,6 +269,8 @@ _write_env() {
         ;;
       ollama)
         # Local Ollama — Anthropic-compatible API (requires Ollama v0.14+)
+        # an ollama.env that cannot be read fails the switch; its readers would quietly use the defaults (xreview #15 r4 #3)
+        if [[ -f "$(_ollama_env)" && ! -r "$(_ollama_env)" ]]; then echo "cc: ollama.env is not readable" >&2; bad=1; fi
         local url; url=$(_ollama_url)
         echo "unset ANTHROPIC_API_KEY"
         echo "export ANTHROPIC_BASE_URL=${url}"
@@ -193,8 +281,28 @@ _write_env() {
         echo "export ANTHROPIC_DEFAULT_HAIKU_MODEL=$(_ollama_haiku_model)"
         ;;
     esac
-  } > "$ENV_FILE"
-  chmod 600 "$ENV_FILE"
+  }
+  return $bad
+}
+
+# _foundry_get NAME: the value of NAME in foundry.env, read as data (`[export ]NAME=value`, the value optionally in one
+# pair of quotes, the last assignment winning). A value is kept only when it is a plain token (letters, digits and
+# . _ : / + = ~ % @ ? & , -); anything else is skipped with a warning that names the variable, never the value.
+_foundry_get() {
+  local want=$1 file="${CONFIG_DIR}/foundry.env" line val out=""
+  local re_line='^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
+  local re_dq='^"(.*)"$' re_sq="^'(.*)'\$" re_ok='^[A-Za-z0-9._:/+=~%@?&,-]{1,1024}$'
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ $re_line ]] || continue
+    [[ "${BASH_REMATCH[2]}" == "$want" ]] || continue
+    val=${BASH_REMATCH[3]}
+    val=${val%"${val##*[![:space:]]}"}
+    if [[ "$val" =~ $re_dq || "$val" =~ $re_sq ]]; then val=${BASH_REMATCH[1]}; fi
+    if [[ "$val" =~ $re_ok ]]; then out=$val
+    else echo "cc: foundry.env: ${want} is not a plain value; skipped" >&2; out=""; fi
+  done < "$file"
+  printf '%s' "$out"
 }
 
 # Remote teamclaude (2026-10-02 to 2026-11-20): cc used to rewrite the loopback URL to
@@ -721,14 +829,201 @@ _status_full() {
   _check "${@}"
 }
 
+# ── --json / --dry-run helpers ────────────────────────────────────────────────
+# Values reach Python as data (environment), never spliced into its source (xreview PR 11 r2).
+_status_json() {
+  CC_J_PROVIDER="$(_active)" CC_J_MODEL="$(_current_model)" CC_J_VERSION="$CC_VERSION" CC_J_ENV="$ENV_FILE" \
+  CC_J_CFG="$CONFIG_DIR" python3 -c '
+import json, os
+e = os.environ
+print(json.dumps({"provider": e["CC_J_PROVIDER"], "model": e["CC_J_MODEL"], "version": e["CC_J_VERSION"],
+                  "env_file": e["CC_J_ENV"], "config_dir": e["CC_J_CFG"]}))
+'
+}
+
+_result_json() {
+  CC_J_CMD="$CMD" CC_J_PROVIDER="$(_active)" CC_J_MODEL="$(_current_model)" python3 -c '
+import json, os
+e = os.environ
+print(json.dumps({"ok": True, "dry_run": False, "command": e["CC_J_CMD"], "provider": e["CC_J_PROVIDER"],
+                  "model": e["CC_J_MODEL"]}))
+'
+}
+
+# The dry-run sandbox lives inside the config dir (mode 0700), so the copies it holds (env.sh can carry an API key)
+# get the same protection as the originals and never land in /tmp. Its root holds only owner (this run's pid, boot id and pid namespace), cfg/
+# and the settings copy; config entries go into cfg/ only, so none can collide with the settings copy (xreview #15 r1
+# #1). In cfg/, the files cc writes are copied in and everything else is a symlink, read-only for cc. With no config
+# dir there is nothing to protect and the real dir is not made: the sandbox goes to the runtime dir. It is removed on
+# any exit; one a SIGKILLed run left is swept by the next dry run (_dry_sweep).
+# _cc_could_mkdir DIR: would `mkdir -p DIR` succeed? Decided without writing: the nearest path that exists, walking up,
+# must be a directory this user can write and enter (a regular file or dangling link in the way fails it), and every
+# missing component must fit the filesystem's NAME_MAX and the whole path its PATH_MAX, counted in bytes (xreview #15
+# r11 #1). A limit that cannot be read counts as a failure: in doubt, the plan says the switch would fail.
+_cc_could_mkdir() {
+  local p="$1" missing=() c name_max path_max
+  while [[ ! -e "$p" && ! -L "$p" ]]; do missing+=("$(basename -- "$p")"); p=$(dirname -- "$p"); done
+  [[ -d "$p" && -w "$p" && -x "$p" ]] || return 1
+  name_max=$(getconf NAME_MAX "$p" 2>/dev/null); path_max=$(getconf PATH_MAX "$p" 2>/dev/null)
+  [[ "$name_max" =~ ^[0-9]+$ && "$path_max" =~ ^[0-9]+$ ]] || return 1
+  for c in "${missing[@]}"; do (( $(printf '%s' "$c" | wc -c) <= name_max )) || return 1; done
+  (( $(printf '%s' "$1" | wc -c) < path_max ))
+}
+_dry_setup() {
+  _cc_real_cfg=$CONFIG_DIR; _cc_real_settings=$SETTINGS
+  if [[ -d "$CONFIG_DIR" ]]; then
+    _dry_sweep
+    _cc_sbx=$(mktemp -d "$CONFIG_DIR/.dry-run.XXXXXX") || { echo "cc: cannot make a dry-run sandbox in $CONFIG_DIR" >&2; exit 1; }
+  elif ! _cc_could_mkdir "$CONFIG_DIR"; then
+    # the real switch would stop at its mkdir, so the plan must not say it would work (xreview #15 r10 #2)
+    echo "cc --dry-run: this switch would fail: cannot make ${CONFIG_DIR}; nothing was written" >&2; exit 1
+  else
+    _cc_sbx=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/cc-dry-run.XXXXXX") || { echo "cc: cannot make a dry-run sandbox" >&2; exit 1; }
+  fi
+  trap 'rm -rf -- "$_cc_sbx"' EXIT
+  trap 'exit 130' INT TERM
+  chmod 700 "$_cc_sbx" && printf 'cc-owner-1 %s %s %s\n' "$$" "$(_cc_boot)" "$(_cc_pidns)" > "$_cc_sbx/owner" \
+    && mkdir "$_cc_sbx/cfg" || exit 1
+  local f n
+  if [[ -d "$CONFIG_DIR" ]]; then
+    for f in "$CONFIG_DIR"/* "$CONFIG_DIR"/.[!.]*; do
+      [[ -e "$f" || -L "$f" ]] || continue
+      n=${f##*/}
+      case "$n" in .dry-run.*) continue ;; esac
+      case "$n" in
+        active-backend|env.sh|teamclaude.env|ollama.env)
+          cp -p -- "$f" "$_cc_sbx/cfg/$n" || exit 1
+          # env.sh is always chmodded after its write, which only its owner can do (xreview #15 r15 #1)
+          [[ -w "$f" && ( "$n" != env.sh || -O "$f" ) ]] || chmod a-w -- "$_cc_sbx/cfg/$n" || exit 1 ;;
+        *) ln -s -- "$f" "$_cc_sbx/cfg/$n" || exit 1 ;;
+      esac
+    done
+  fi
+  # A copy is ours, whoever owns the original (cp -p keeps no owner for an unprivileged caller): what this user cannot
+  # write for real, the sandbox does not let it write either, so the plan fails where the switch would (xreview #15
+  # r14: a root-owned 0644 settings.json). A config dir it cannot add files to already stops the dry run at its mktemp.
+  if [[ -f "$SETTINGS" ]]; then
+    cp -p -- "$SETTINGS" "$_cc_sbx/settings.json" || exit 1
+    [[ -w "$SETTINGS" ]] || chmod a-w -- "$_cc_sbx/settings.json" || exit 1
+    SETTINGS="$_cc_sbx/settings.json"
+  else SETTINGS="$_cc_sbx/settings.absent"; fi
+  CONFIG_DIR="$_cc_sbx/cfg"; ACTIVE_FILE="$CONFIG_DIR/active-backend"; ENV_FILE="$CONFIG_DIR/env.sh"
+}
+
+# A sandbox is swept only when it is provably one of cc's and its run is gone (xreview #15 r1 #4): the exact mktemp
+# name shape, a real directory (no link) owned by this user, an owner file (no link, ours) naming a pid for which the
+# kernel answers "no such process". A pid that runs (even a reused one) or that cannot be signalled (another user's:
+# EPERM, xreview #15 r2 #4) keeps it, as does any other doubt; no age is trusted. The owner line is "cc-owner-1 pid boot pidns"; only that exact tagged shape is ever probed (xreview #15 r8 #1: an untagged
+# three-field line could be read as either layout):
+# a pid means something only in the boot of the kernel and the pid namespace that wrote it. A hostname proves neither
+# (two machines can share one over NFS, and the initial pid namespace has the same inode everywhere: xreview #15 r6 #1,
+# r7 #1), so the kernel's boot_id stands for the machine. A sandbox from another machine, boot or container sharing this
+# config dir is never probed, only kept, as is one whose identity is unknown; one a SIGKILLed run left before a reboot
+# therefore stays until removed by hand (it is inside the 0700 config dir).
+_cc_pidns() { local n; n=$(readlink /proc/self/ns/pid 2>/dev/null); [[ "$n" =~ ^pid:\[[0-9]+\]$ ]] && echo "$n" || echo "?"; }
+_cc_boot() {
+  local b; b=$(head -c 64 /proc/sys/kernel/random/boot_id 2>/dev/null); b=${b%$'\n'}
+  [[ "$b" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] && echo "$b" || echo "?"
+}
+_dry_sweep() {
+  local d tag pid boot ns rest err me_ns me_boot
+  me_ns=$(_cc_pidns); me_boot=$(_cc_boot)
+  [[ "$me_boot" != "?" && "$me_ns" != "?" ]] || return 0   # this run's own identity unknown: sweep nothing
+  for d in "$CONFIG_DIR"/.dry-run.??????; do
+    [[ -d "$d" && ! -L "$d" && -O "$d" && -f "$d/owner" && ! -L "$d/owner" && -O "$d/owner" ]] || continue
+    tag=""; pid=""; boot=""; ns=""; rest=""
+    read -r tag pid boot ns rest < <(head -c 256 -- "$d/owner" 2>/dev/null) || :
+    [[ "$tag" == cc-owner-1 && "$pid" =~ ^[1-9][0-9]{0,9}$ && -z "$rest" ]] || continue
+    [[ "$boot" == "$me_boot" && "$ns" == "$me_ns" ]] || continue
+    err=$(LC_ALL=C kill -0 "$pid" 2>&1)   # empty when it runs; EPERM's text when it is another user's
+    [[ "$err" == *"No such process"* ]] || continue
+    rm -rf -- "$d"
+  done
+}
+
+# What the sandboxed run changed, against the real files: backend, model, env.sh by variable NAME (values are never
+# printed: env.sh can carry an API key), and the files that would change.
+_dry_report() {
+  CC_REAL="$_cc_real_cfg" CC_SBX="$CONFIG_DIR" CC_REAL_SETTINGS="$_cc_real_settings" CC_SBX_SETTINGS="$SETTINGS" \
+  CC_J_CMD="$CMD" CC_J_JSON="$CC_JSON" python3 -c '
+import json, os, re
+e = os.environ
+R, S = e["CC_REAL"], e["CC_SBX"]
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
+def read(p):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f: return f.read()
+    except OSError: return None
+def envmap(text):
+    exp, uns = {}, set()
+    for line in (text or "").splitlines():
+        line = line.strip()
+        m = re.match(r"export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if m:
+            exp[m.group(1)] = m.group(2); uns.discard(m.group(1)); continue
+        m = re.match(r"unset\s+(.*)$", line)
+        if m:
+            for n in m.group(1).split("#")[0].split():
+                if NAME.match(n): uns.add(n); exp.pop(n, None)
+    return exp, uns
+def model(p):
+    try:
+        with open(p) as f: return str(json.load(f).get("model", "unknown"))
+    except Exception: return "unknown"
+def settings(p):
+    try:
+        with open(p) as f: return json.load(f)
+    except Exception: return None
+def active(d):
+    t = read(os.path.join(d, "active-backend"))
+    return t.strip() if t else "direct"
+def body(t, name):
+    if t is None or name != "env.sh": return t
+    return "\n".join(l for l in t.splitlines() if not l.startswith("# Claude Code active backend:"))
+bexp, _ = envmap(read(os.path.join(R, "env.sh")))
+aexp, auns = envmap(read(os.path.join(S, "env.sh")))
+env = {"set": sorted(aexp), "unset": sorted(auns - set(aexp)),
+       "changed": sorted(n for n in aexp if bexp.get(n) != aexp[n]),
+       "dropped": sorted(n for n in bexp if n not in aexp)}
+files = []
+for n in sorted(os.listdir(S)):
+    p = os.path.join(S, n)
+    if os.path.islink(p) or not os.path.isfile(p): continue
+    if body(read(p), n) != body(read(os.path.join(R, n)), n): files.append(n)
+if settings(e["CC_SBX_SETTINGS"]) != settings(e["CC_REAL_SETTINGS"]): files.append("settings.json")
+plan = {"dry_run": True, "command": e["CC_J_CMD"],
+        "backend": {"from": active(R), "to": active(S)},
+        "model": {"from": model(e["CC_REAL_SETTINGS"]), "to": model(e["CC_SBX_SETTINGS"])},
+        "env": env, "files": files}
+if e["CC_J_JSON"] == "1":
+    print(json.dumps(plan)); raise SystemExit
+def ft(d): return d["from"] if d["from"] == d["to"] else d["from"] + " \u2192 " + d["to"]
+def same(d): return " (unchanged)" if d["from"] == d["to"] else ""
+print("")
+print("  cc --dry-run " + e["CC_J_CMD"] + ": nothing written")
+print("    backend : " + ft(plan["backend"]) + same(plan["backend"]))
+print("    model   : " + ft(plan["model"]) + same(plan["model"]))
+parts = [w + " " + " ".join(env[k]) for w, k in (("sets", "changed"), ("drops", "dropped")) if env[k]]
+print("    env.sh  : " + ("; ".join(parts) if parts else "no variable changes") + " (names only)")
+print("    files   : " + (" ".join(files) if files else "none"))
+print("")
+'
+}
+
 # ── Main ──────────────────────────────────────────────────────────────────────
-CMD="${1:-status}"
+exec 3>&1
+if [[ $CC_DRY -eq 1 ]]; then
+  _dry_setup
+  exec 1>/dev/null        # the command's own text ("Switched to ...") would describe a write that is not happening
+elif [[ $CC_JSON -eq 1 && $_cc_writes == 1 ]]; then
+  exec 1>&2               # the human text goes to stderr; stdout carries only the JSON
+fi
 
 case "$CMD" in
   teams|direct|bedrock|vertex|foundry)
     provider="$CMD"
     model=$(_opus_model "$provider")
-    echo "$provider" > "$ACTIVE_FILE"
+    echo "$provider" > "$ACTIVE_FILE" || _cc_failed=1
     _write_env "$provider"
     _set_model "$model"
     echo ""
@@ -751,7 +1046,7 @@ case "$CMD" in
       provider="teamclaude"
       mode_label="reverse proxy"
     fi
-    echo "teamclaude" > "$ACTIVE_FILE"
+    echo "teamclaude" > "$ACTIVE_FILE" || _cc_failed=1
     _write_env "$provider"
     tc_model=$(sed -n "s/^#\s*TEAMCLAUDE_MODEL=//p" "${CONFIG_DIR}/teamclaude.env" 2>/dev/null | tail -1)
     # a model id, nothing else: the cache is text a key could sit in (xreview PR 11 r2)
@@ -768,28 +1063,45 @@ case "$CMD" in
     provider="ollama"
     # Optional model override: cc ollama deepseek-r1:70b
     if [[ -n "${2:-}" ]]; then
+      # A model name only (xreview #15 r1 #2): it is spliced into the sed program and the heredoc below, so a | or a
+      # newline in it could add a sed command such as `w /some/file`. This alphabet has none of sed's or the shell's
+      # special characters (| & \ " $ ` newline).
+      _ollama_re='^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
+      if [[ ! "$2" =~ $_ollama_re ]]; then
+        echo "  ✗ not an Ollama model name (letters, digits and . _ : / -, at most 128)" >&2; exit 2
+      fi
       ollama_env=$(_ollama_env)
       if [[ -f "$ollama_env" ]]; then
-        sed -i "s|^export OLLAMA_MODEL=.*|export OLLAMA_MODEL=\"${2}\"|" "$ollama_env"
+        # replace the line, or add it when the file has none (xreview #15 r3 #4: a URL-only file kept the default)
+        _og=0; grep -q '^export *OLLAMA_MODEL=' "$ollama_env" || _og=$?
+        if [[ $_og -eq 0 ]]; then
+          sed -i "s|^export *OLLAMA_MODEL=.*|export OLLAMA_MODEL=\"${2}\"|" "$ollama_env" || _cc_failed=1
+        elif [[ $_og -eq 1 ]]; then
+          # a file whose last line has no newline gets one first, or the line would join it (xreview #15 r4 #2)
+          _onl=""; [[ -s "$ollama_env" && -n "$(tail -c1 "$ollama_env")" ]] && _onl=$'\n'
+          printf '%sexport OLLAMA_MODEL="%s"\n' "$_onl" "$2" >> "$ollama_env" || _cc_failed=1
+        else
+          echo "  ✗ cannot read ${ollama_env}" >&2; _cc_failed=1
+        fi
       else
         mkdir -p "$CONFIG_DIR"
-        cat > "$ollama_env" <<EOF
+        cat > "$ollama_env" <<EOF || _cc_failed=1
 export OLLAMA_URL="http://localhost:11434"
 export OLLAMA_MODEL="${2}"
 export OLLAMA_OPUS_MODEL="${2}"
 export OLLAMA_SONNET_MODEL="${2}"
 export OLLAMA_HAIKU_MODEL="${2}"
 EOF
-        chmod 600 "$ollama_env"
+        chmod 600 "$ollama_env" || _cc_failed=1
       fi
     fi
     ollama_model=$(_ollama_default_model)
-    echo "$provider" > "$ACTIVE_FILE"
+    echo "$provider" > "$ACTIVE_FILE" || _cc_failed=1
     _write_env "$provider"
     _set_model "$ollama_model"
     echo ""
     echo "  → Switched to Ollama (model: ${ollama_model})"
-    echo "    URL: $(_ollama_url)"
+    echo "    URL: $(_url_shown "$(_ollama_url)")"
     if [[ "${CC_AUTO_SOURCE:-}" != "1" ]]; then
       echo "    Run: source ~/.config/claude-code/env.sh   (or open a new terminal)"
     fi
@@ -897,7 +1209,8 @@ EOF
     ;;
 
   status|"")
-    _status
+    # a JSON form that could not be produced is a failure, never an empty exit 0 (xreview #15 r3 #3)
+    if [[ $CC_JSON -eq 1 ]]; then _status_json || _cc_failed=1; else _status; fi
     ;;
 
   help|-h|--help)
@@ -939,6 +1252,11 @@ EOF
     echo "    cc account           List available accounts"
     echo "    cc account NAME      Switch to a specific account"
     echo ""
+    echo "  FLAGS  (anywhere in the arguments)"
+    echo "    --json        One JSON object on stdout (status, version, usage, every switch); text goes to stderr"
+    echo "    --dry-run     Show what a switch would change (backend, model, env.sh names, files); writes nothing"
+    echo "                  e.g. cc --dry-run direct   cc haiku --dry-run --json"
+    echo ""
     echo "  INFO"
     echo "    cc            Show current provider + model"
     echo "    cc status     Same as above"
@@ -964,6 +1282,7 @@ EOF
   usage)
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     shift
+    [[ $CC_JSON -eq 1 ]] && set -- "$@" --json   # cc-usage has its own --json
     exec /usr/bin/python3 "${SCRIPT_DIR}/cc-usage" "$@"
     ;;
 
@@ -992,8 +1311,8 @@ EOF
     acct_dir=""
     if [[ "$name" == "default" ]]; then
       acct_dir="${HOME}/.claude"
-    elif [[ -d "${CONFIG_DIR}/accounts/${name}" ]]; then
-      acct_dir="${CONFIG_DIR}/accounts/${name}"
+    elif [[ -d "${CC_REAL_CONFIG_DIR}/accounts/${name}" ]]; then
+      acct_dir="${CC_REAL_CONFIG_DIR}/accounts/${name}"
     elif [[ "$name" == ccs:* && -d "${HOME}/.ccs/instances/${name#ccs:}" ]]; then
       acct_dir="${HOME}/.ccs/instances/${name#ccs:}"
     elif [[ -d "${HOME}/.ccs/instances/${name}" ]]; then
@@ -1003,11 +1322,19 @@ EOF
       echo "  Run 'cc account' to list available accounts." >&2
       exit 1
     fi
-    # Write CLAUDE_CONFIG_DIR into env.sh (append to existing provider config)
-    if grep -q CLAUDE_CONFIG_DIR "$ENV_FILE" 2>/dev/null; then
-      sed -i "s|^export CLAUDE_CONFIG_DIR=.*|export CLAUDE_CONFIG_DIR=${acct_dir}|" "$ENV_FILE"
+    # Write CLAUDE_CONFIG_DIR into env.sh: every earlier export of it is dropped and one is appended, quoted, never
+    # through sed. The `unset CLAUDE_CONFIG_DIR` line _write_env writes is not an export: an older cc took it for one
+    # and appended nothing, so the switch did nothing (xreview #15 r1 #7).
+    # A failed read of env.sh fails the switch: grep's 1 means no line was kept, 2 an error; an error must not leave
+    # env.sh holding only the account line (xreview #15 r2 #3).
+    if _acct_tmp=$(mktemp "${ENV_FILE}.XXXXXX"); then
+      _g=1
+      if [[ -e "$ENV_FILE" ]]; then grep -v '^export CLAUDE_CONFIG_DIR=' -- "$ENV_FILE" > "$_acct_tmp"; _g=$?; fi
+      if [[ $_g -le 1 ]] && printf 'export CLAUDE_CONFIG_DIR=%q\n' "$acct_dir" >> "$_acct_tmp" \
+         && chmod 600 "$_acct_tmp" && mv -f -- "$_acct_tmp" "$ENV_FILE"; then :
+      else rm -f -- "$_acct_tmp"; _cc_failed=1; fi
     else
-      echo "export CLAUDE_CONFIG_DIR=${acct_dir}" >> "$ENV_FILE"
+      _cc_failed=1
     fi
     echo ""
     echo "  → Account: ${name} (${acct_dir})"
@@ -1056,7 +1383,12 @@ EOF
     ;;
 
   version)
-    echo "claude-code-switcher v1.0.0"
+    if [[ $CC_JSON -eq 1 ]]; then
+      CC_J_VERSION="$CC_VERSION" python3 -c 'import json, os; print(json.dumps({"version": os.environ["CC_J_VERSION"]}))' \
+        || _cc_failed=1
+    else
+      echo "claude-code-switcher v${CC_VERSION}"
+    fi
     ;;
 
   *)
@@ -1064,3 +1396,16 @@ EOF
     exit 1
     ;;
 esac
+
+# ── After a switch: the dry-run plan, or the --json result ────────────────────
+if [[ $_cc_failed -ne 0 ]]; then
+  if [[ $CC_DRY -eq 1 ]]; then echo "cc --dry-run: this switch would fail (see above); nothing was written" >&2
+  elif [[ $_cc_writes == 1 ]]; then echo "cc: the switch did not complete (see above)" >&2
+  else echo "cc: ${CMD:-status} failed (see above)" >&2; fi
+  exit 1
+fi
+if [[ $CC_DRY -eq 1 ]]; then
+  _dry_report >&3 || { echo "cc: the dry-run report failed; nothing was written" >&2; exit 1; }
+elif [[ $CC_JSON -eq 1 && $_cc_writes == 1 ]]; then
+  _result_json >&3 || { echo "cc: the switch was made, but its JSON result could not be produced" >&2; exit 1; }
+fi

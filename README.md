@@ -30,6 +30,7 @@ cc setup-foundry    # Azure endpoint + key for AI Foundry
 ```
 cc                  Show current provider + model
 cc status           Same as above
+cc status --json    Provider, model, version as JSON (see Scripting below)
 
 cc teams            Claude Teams (OAuth browser login)  [default]
 cc direct           Direct Anthropic API (API key)
@@ -65,6 +66,21 @@ With `--paid`, each one sends a real one-token request ("hi", `max_tokens: 1`) t
 
 - **Agents, status lines, prompts, cron jobs and timers:** never pass `--paid`. To learn the active provider, read `~/.config/claude-code/active-backend` (and the model from `~/.config/claude-code/env.sh`), or run `cc status`, which reads local files only and makes no network call.
 - **People:** pass `--paid` by hand only, one run at a time, when you are actually debugging a provider.
+
+### Scripting: `--json` and `--dry-run`
+
+`foundry.env` is read as data, never sourced (since 1.1.0): `export NAME="value"` lines for `ANTHROPIC_FOUNDRY_RESOURCE`, `ANTHROPIC_FOUNDRY_BASE_URL` (or the older `AZURE_FOUNDRY_ENDPOINT`) and `ANTHROPIC_FOUNDRY_API_KEY` (or `AZURE_ANTHROPIC_API_KEY`), as `cc setup-foundry` writes them; a value with any character outside letters, digits and `. _ : / + = ~ % @ ? & , -` is skipped with a warning that names the variable only. An Ollama model name (`cc ollama MODEL`) is letters, digits and `. _ : / -`; when `ollama.env` has no `OLLAMA_MODEL` line, the line is added. cc prints an Ollama URL without its `user:password@`, query or fragment; env.sh still gets the whole URL.
+
+Both flags work anywhere in the arguments (`cc --dry-run direct`, `cc haiku --dry-run --json`, `cc teamclaude --dry-run --mitm`).
+
+- **`--json`** prints one JSON object on stdout; the human text goes to stderr. It works for `status` (`provider`, `model`, `version`, `env_file`, `config_dir`), `version`, `usage` (cc-usage's own JSON) and every switch command (`{"ok": true, "dry_run": false, "command", "provider", "model"}`). A command that fails, or whose JSON cannot be produced, exits non-zero with nothing on stdout. Any other command refuses it with exit 2.
+- **`--dry-run`** runs a switch (a provider, `teamclaude [--mitm]`, `ollama [MODEL]`, a model tier, `account NAME`) against a sandbox and reports what it would change: backend from → to, model from → to, the env.sh variables it would set, change or drop, and the files that would change. **Names only:** env.sh can carry an API key (`direct`, `foundry`), so no value is ever printed. Nothing outside the sandbox is written. The sandbox is a 0700 directory inside `~/.config/claude-code` (copies of the files cc writes, links to the rest, and a copy of settings.json), removed on exit. One a killed run left is swept by the next dry run only when it is provably cc's (the mktemp name shape and an owner file), was made in this boot of this machine (the kernel's boot id) and in this pid namespace (a config dir shared with another machine or container keeps the other's; one left by a killed run before a reboot stays until removed by hand), and its run's pid no longer runs; no age is trusted. With no `~/.config/claude-code` yet, a dry run does not create it: the sandbox goes to `$XDG_RUNTIME_DIR`. A switch whose write fails (settings.json not JSON, an unwritable or unreadable file, a full disk) exits 1 with no JSON and no plan. `vertex --dry-run` does not run `gcloud`, which writes its own logs and caches outside the sandbox; the one outside command a dry run runs is `teamclaude env`, which only reads. `setup-*`, `check`, `scan` and `usage` refuse `--dry-run` with exit 2; on `status`, `version` and `account` (the listing) it is the command itself.
+
+```bash
+cc --dry-run direct          # what would switching to direct change?
+cc haiku --dry-run --json    # {"dry_run": true, "backend": {...}, "model": {"from": ..., "to": ...}, "env": {...}, "files": ["settings.json"]}
+cc status --json | jq -r .provider
+```
 
 ## Scan — Model Availability Matrix
 
