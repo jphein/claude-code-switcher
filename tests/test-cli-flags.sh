@@ -134,10 +134,15 @@ check "a failed report exits non-zero and says so" '[ $RC -ne 0 ] && grep -q "re
 echo "the sweep takes only cc's own sandboxes whose run is gone (xreview #15 r1 #4)"
 fresh_home; C="$H/.config/claude-code"
 sleep 0 & dead=$!; wait "$dead"
-mkdir -p "$C/.dry-run.dead01" "$C/.dry-run.live01" "$C/.dry-run.noown1" "$C/.dry-run.archive" "$C/.dry-run.badpid" "$C/.dry-run.pid001"
-echo 1 > "$C/.dry-run.pid001/owner"
-echo "$dead" > "$C/.dry-run.dead01/owner"; echo "$$" > "$C/.dry-run.live01/owner"; echo "$dead" > "$C/.dry-run.archive/owner"
+me="$HOSTNAME $(readlink /proc/self/ns/pid)"   # the identity cc writes: host and pid namespace
+mkdir -p "$C/.dry-run.dead01" "$C/.dry-run.live01" "$C/.dry-run.noown1" "$C/.dry-run.archive" "$C/.dry-run.badpid" "$C/.dry-run.pid001" \
+  "$C/.dry-run.ohost1" "$C/.dry-run.ons001" "$C/.dry-run.oldfmt"
+echo "1 $me" > "$C/.dry-run.pid001/owner"
+echo "$dead $me" > "$C/.dry-run.dead01/owner"; echo "$$ $me" > "$C/.dry-run.live01/owner"; echo "$dead $me" > "$C/.dry-run.archive/owner"
 echo 'x; rm -rf ~' > "$C/.dry-run.badpid/owner"
+echo "$dead otherhost $(readlink /proc/self/ns/pid)" > "$C/.dry-run.ohost1/owner"
+echo "$dead $HOSTNAME pid:[1]" > "$C/.dry-run.ons001/owner"
+echo "$dead" > "$C/.dry-run.oldfmt/owner"
 touch -d '2 days ago' "$C"/.dry-run.*
 run --dry-run sonnet
 check "a sandbox whose run is gone is swept" '[ ! -e "$C/.dry-run.dead01" ]'
@@ -146,6 +151,17 @@ check "a directory without an owner file is kept" '[ -d "$C/.dry-run.noown1" ]'
 check "a directory of another name shape is kept" '[ -d "$C/.dry-run.archive" ]'
 check "an owner file that is not a pid is kept" '[ -d "$C/.dry-run.badpid" ]'
 check "a pid that runs as another user (pid 1) is kept (xreview #15 r2 #4)" '[ -d "$C/.dry-run.pid001" ]'
+check "another host's sandbox is kept (xreview #15 r6 #1)" '[ -d "$C/.dry-run.ohost1" ]'
+check "another pid namespace's sandbox is kept (xreview #15 r6 #1)" '[ -d "$C/.dry-run.ons001" ]'
+check "an owner with no host or namespace is kept" '[ -d "$C/.dry-run.oldfmt" ]'
+fresh_home; cat > "$H/bin/python3" <<'STUB'
+#!/bin/sh
+# records the sandbox's owner line when the dry-run report runs (CC_SBX is the sandbox's cfg/)
+[ -n "${CC_SBX:-}" ] && cat "$CC_SBX/../owner" > "$HOME/owner-seen"
+exec /usr/bin/python3 "$@"
+STUB
+chmod +x "$H/bin/python3"; run --dry-run sonnet
+check "a dry run's own owner line is: pid host pidns" '[ $RC -eq 0 ] && grep -Eq "^[1-9][0-9]* " "$H/owner-seen" && [ "$(cut -d" " -f2- "$H/owner-seen")" = "$me" ]'
 
 echo "no config entry can collide with the settings copy (xreview #15 r1 #1)"
 fresh_home; C="$H/.config/claude-code"
