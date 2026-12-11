@@ -214,6 +214,17 @@ for c in status version account; do
   run "$c" --dry-run
   check "read-only $c --dry-run: exit 0, no ~/.config/claude-code made (xreview #15 r2 #2)" '[ $RC -eq 0 ] && [ ! -e "$H/.config/claude-code" ]'
 done
+for c in status version; do
+  run "$c" --json
+  check "read-only $c --json: exit 0, JSON, no ~/.config/claude-code made (xreview #15 r9 #2)" '[ $RC -eq 0 ] && valid_json && [ ! -e "$H/.config/claude-code" ]'
+done
+
+echo "a config dir that cannot be made stops a switch before anything (xreview #15 r9 #2)"
+fresh_home; rm -rf "$H/.config"; touch "$H/.config"   # a regular file where the dir's parent should be
+run direct --json
+check "exit 1, nothing on stdout, says so" '[ $RC -eq 1 ] && [ ! -s "$H/out" ] && grep -q "cannot make" "$H/err"'
+run status --json
+check "status still answers: exit 0, JSON" '[ $RC -eq 0 ] && valid_json'
 
 echo "a failed write fails the switch, with no JSON and no plan (xreview #15 r1 #6)"
 fresh_home; echo '{not json' > "$H/.claude/settings.json"

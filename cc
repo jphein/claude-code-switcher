@@ -44,8 +44,12 @@ fi
 _cc_dry_asked=$CC_DRY
 [[ $CC_DRY -eq 1 && $_cc_writes == 1 ]] || CC_DRY=0   # on a read-only command a dry run is the command itself
 _cc_failed=0                                         # set by any write that fails; the run then exits 1, no JSON
-# Any --dry-run writes nothing outside a sandbox, not even this dir, on a read-only command too (xreview #15 r2 #2).
-[[ $_cc_dry_asked -eq 1 ]] || mkdir -p "$CONFIG_DIR"
+# Any --dry-run writes nothing outside a sandbox, not even this dir, on a read-only command too (xreview #15 r2 #2). A
+# read-only command (status, version, usage, the account listing) never makes it either, and a command that writes
+# stops here when it cannot be made, before anything reports success (xreview #15 r9 #2).
+if [[ $_cc_dry_asked -ne 1 && $_cc_writes != 0 ]]; then
+  mkdir -p "$CONFIG_DIR" 2>/dev/null || { echo "cc: cannot make ${CONFIG_DIR}" >&2; exit 1; }
+fi
 
 # ── Model IDs per provider ───────────────────────────────────────────────────
 _opus_model() {
