@@ -152,6 +152,22 @@ grep -qx "export NO_PROXY='${FLEET_NP}'" "$(last_env)" \
   && ok "NO_PROXY: every fleet entry kept (bare LAN names, .local); a key-length token and a non-hostname dropped" \
   || bad "NO_PROXY fleet entries ($(grep NO_PROXY= "$(last_env)"))"
 rm -rf "$LAST_HOME"
+# xreview 13 r1: a key inside a dotted name (its label fits DNS's 63) and universal CIDRs. Every label is cut at 32
+# characters, an IPv4 entry needs octets <= 255 and a prefix of 8..32. Both the CLI path and the cached path, and the
+# rewritten cache too.
+L32=$(printf 'b%.0s' $(seq 32)); L33=$(printf 'c%.0s' $(seq 33))
+NP_HOSTILE="${LONGKEY}.local,.${LONGKEY}.local,a.${LONGKEY}.jphe.in,0.0.0.0/0,10.0.0.0/7,300.1.1.1,0.0.0.0,${L33},.${L33},${L33}.jphe.in,${L32},.${L32},${L32}.jphe.in,10.1.2.3"
+NP_KEPT="localhost,127.0.0.1,::1,${L32},.${L32},${L32}.jphe.in,10.1.2.3"
+for how in cli cached; do
+  run_case "mitm ($how), key-in-a-dotted-name, universal CIDRs, 32/33 label boundaries" --mitm "" "$how" "export NO_PROXY='${NP_HOSTILE}'"
+  grep -qx "export NO_PROXY='${NP_KEPT}'" "$(last_env)" \
+    && ok "NO_PROXY ($how): a key inside a dotted name, 0.0.0.0/0, /7, octet 300 and 33-char labels dropped; 32 kept" \
+    || bad "NO_PROXY ($how) hostile entries ($(grep NO_PROXY= "$(last_env)"))"
+  if grep -qF "$LONGKEY" "$(last_env)" "$LAST_HOME/.config/claude-code/teamclaude.env"; then bad "($how) the key-shaped label is in env.sh or the cache"
+  else ok "($how) the key-shaped label is in neither env.sh nor the cache"; fi
+  grep -qF '0.0.0.0' "$LAST_HOME/.config/claude-code/teamclaude.env" && bad "($how) the cache keeps 0.0.0.0" || ok "($how) the cache drops 0.0.0.0"
+  rm -rf "$LAST_HOME"
+done
 CA_JUNK=1 run_case "mitm, teamclaude-ca.pem with a PEM header but no certificate" --mitm "" cli "$MITM_OUT"
 [ -z "$(last_ca)" ] && ok "a CA file that does not parse as a certificate is dropped" || bad "a non-parsing CA file is dropped (got $(last_ca))"
 rm -rf "$LAST_HOME"
@@ -164,10 +180,12 @@ run_case "reverse, hostile TEAMCLAUDE_MODEL comment in the cache" "" "" cached "
 $INJ"
 [ -e "$LAST_HOME/PWNED" ] || [ -e PWNED ] && bad "model comment: no code runs" || ok "model comment: no code runs"
 grep -qF "$KEY" "$LAST_HOME/.claude/settings.json" && bad "model comment: not written to settings.json" || ok "model comment: not written to settings.json"
+grep -q 'TEAMCLAUDE_MODEL' "$LAST_HOME/.config/claude-code/teamclaude.env" && bad "a hostile model comment is gone from the rewritten cache" || ok "a hostile model comment is gone from the rewritten cache"
 rm -rf "$LAST_HOME"; rm -f PWNED
 run_case "reverse, valid TEAMCLAUDE_MODEL comment (positive control)" "" "" cached "$REV_OUT
 # TEAMCLAUDE_MODEL=claude-opus-5-5"
 grep -q '"model": "claude-opus-5-5"' "$LAST_HOME/.claude/settings.json" && ok "a valid model id is applied" || bad "a valid model id is applied ($(cat "$LAST_HOME/.claude/settings.json"))"
+grep -qx '# TEAMCLAUDE_MODEL=claude-opus-5-5' "$LAST_HOME/.config/claude-code/teamclaude.env" && ok "a valid model comment survives the cache rewrite" || bad "a valid model comment survives the cache rewrite"
 rm -rf "$LAST_HOME"
 run_case "mitm, hostile cached env" --mitm "" cached "$HOSTILE"; rm -rf "$LAST_HOME"
 run_case "reverse, hostile cached env" "" "" cached "$HOSTILE"; rm -rf "$LAST_HOME"
