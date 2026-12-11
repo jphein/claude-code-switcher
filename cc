@@ -154,10 +154,16 @@ _write_env() {
         [[ "$provider" == "teamclaude-mitm" ]] && tc_mitm="--mitm"
         local tc_env="${CONFIG_DIR}/teamclaude.env"
         if command -v teamclaude &>/dev/null; then
-          teamclaude env $tc_mitm | _tc_remote_rewrite
-          teamclaude env $tc_mitm > "$tc_env" 2>/dev/null
+          # The CLI's output is data: only allowlisted values are read from it (_tc_env_lines). Its stderr is
+          # dropped, not relayed, so a diagnostic that names a proxy URL or key never reaches the terminal.
+          local tc_raw tc_rc tc_clean
+          tc_raw=$(teamclaude env $tc_mitm 2>/dev/null); tc_rc=$?
+          tc_clean=$(printf '%s\n' "$tc_raw" | _tc_env_lines "$tc_mitm")
+          [[ $tc_rc -ne 0 ]] && echo "# WARNING: teamclaude env exited ${tc_rc}; this is the fixed loopback form"
+          printf '%s\n' "$tc_clean"
+          [[ $tc_rc -eq 0 ]] && ( umask 077; printf '%s\n' "$tc_clean" > "$tc_env" )
         elif [[ -f "$tc_env" ]]; then
-          _tc_remote_rewrite < "$tc_env"
+          _tc_env_lines "$tc_mitm" < "$tc_env"
         else
           echo "# WARNING: teamclaude CLI not found and ${tc_env} missing"
           echo "# Install: cd ~/Projects/teamclaude && npm link"
@@ -186,24 +192,59 @@ _write_env() {
 # host runs its own forwarder on 127.0.0.1:3456 that holds its key in a 0600 file, so env.sh keeps
 # the loopback form and never carries a key or any URL userinfo. A remote.env left on a host is
 # ignored except TC_CA (a CA bundle path, not a secret), and env.sh says so.
-_tc_remote_rewrite() {
+#
+# _tc_env_lines MITM_FLAG < teamclaude-env-output: env.sh's teamclaude block is GENERATED, not filtered
+# (xreview PR 11 r1). The endpoints are fixed loopback assignments whatever the input says; from the input
+# only three values are read, each kept only when it matches a strict alphabet: the CA path, NO_PROXY and
+# API_TIMEOUT_MS. Any other line (a key export, a remote host, userinfo, an account pin) is dropped.
+TC_LOOPBACK_PORT=3456
+_tc_env_lines() {
+  local mitm="$1" line v ca="" noproxy="" timeout=""
+  while IFS= read -r line; do
+    case "$line" in
+      "export NODE_EXTRA_CA_CERTS="*)
+        v=${line#export NODE_EXTRA_CA_CERTS=}; v=${v#\'}; v=${v%\'}
+        [[ "$v" =~ ^/[A-Za-z0-9._/-]+$ ]] && ca=$v ;;
+      "export NO_PROXY="*)
+        v=${line#export NO_PROXY=}; v=${v#\'}; v=${v%\'}
+        [[ "$v" =~ ^[A-Za-z0-9.,:*/_-]+$ ]] && noproxy=$v ;;
+      "export API_TIMEOUT_MS="*)
+        v=${line#export API_TIMEOUT_MS=}
+        [[ "$v" =~ ^[0-9]{1,9}$ ]] && timeout=$v ;;
+    esac
+  done
   local f="${CONFIG_DIR}/teamclaude-remote.env"
   if [[ -f "$f" ]]; then
-    local TC_CA
-    TC_CA=$(sed -n 's/^TC_CA=//p' "$f" | tail -1 | tr -d "\"'")
-    echo "# ${f} is ignored: the local forwarder on 127.0.0.1:3456 holds the key (no key in env.sh)"
-    if [[ -n "$TC_CA" && "$TC_CA" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
-      sed -e "s#^export NODE_EXTRA_CA_CERTS=.*#export NODE_EXTRA_CA_CERTS=${TC_CA}#" -e 's#://[^/@ ]*@#://#g'
-    else
-      sed -e 's#://[^/@ ]*@#://#g'
-    fi
-  else
-    sed -e 's#://[^/@ ]*@#://#g'
+    local tc_ca
+    tc_ca=$(sed -n 's/^TC_CA=//p' "$f" | tail -1 | tr -d "\"'")
+    echo "# ${f} is ignored: the local forwarder on 127.0.0.1:${TC_LOOPBACK_PORT} holds the key (no key in env.sh)"
+    [[ "$tc_ca" =~ ^/[A-Za-z0-9._/-]+$ ]] && ca=$tc_ca
   fi
+  if [[ -n "$mitm" ]]; then
+    local url="http://127.0.0.1:${TC_LOOPBACK_PORT}"
+    echo "export HTTPS_PROXY=${url}"
+    echo "export HTTP_PROXY=${url}"
+    echo "export https_proxy=${url}"
+    echo "export http_proxy=${url}"
+    echo "export NO_PROXY='${noproxy:-localhost,127.0.0.1,::1}'"
+    echo "export no_proxy='${noproxy:-localhost,127.0.0.1,::1}'"
+    [[ -n "$ca" ]] && echo "export NODE_EXTRA_CA_CERTS='${ca}'"
+    echo "unset ANTHROPIC_BASE_URL"
+  else
+    echo "export ANTHROPIC_BASE_URL=http://localhost:${TC_LOOPBACK_PORT}"
+  fi
+  [[ -n "$timeout" ]] && echo "export API_TIMEOUT_MS=${timeout}"
+  return 0
 }
 
 _probe_http() {
   curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$@" 2>/dev/null || echo "000"
+}
+
+# A probe of the local forwarder: no ~/.curlrc (-q must come first), no proxy from the environment, a literal
+# loopback address, and nothing that could carry a key (xreview PR 11 r1).
+_probe_loopback() {
+  curl -q -s -o /dev/null -w "%{http_code}" --max-time 10 --noproxy '*' "http://127.0.0.1:${TC_LOOPBACK_PORT}$1" 2>/dev/null || echo "000"
 }
 
 _status_label() {
@@ -231,10 +272,9 @@ _check() {
   names+=("teams"); statuses+=("skip:OAuth (use 'claude')")
 
   # teamclaude — probe the control endpoint (works for both reverse-proxy and MITM)
-  local tc_port=3456
   local code
   # the local forwarder answers for the remote proxy; no key is sent from here (row d3d3cc19)
-  code=$(_probe_http "http://localhost:${tc_port}/teamclaude/status")
+  code=$(_probe_loopback /teamclaude/status)
   names+=("teamclaude"); statuses+=("$code")
 
   # direct
