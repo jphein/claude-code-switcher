@@ -209,8 +209,19 @@ _write_env() {
 TC_LOOPBACK_PORT=3456
 # A CA path is kept only when it names an existing file that starts as a PEM certificate: a key cannot pass as one by
 # its shape alone (xreview PR 11 r2).
+# r3: the path must also be one of teamclaude's own CA files in the user's config dir (teamclaude-ca.pem, the MITM
+# CA; teamclaude-ca-bundle.pem, MITM + TLS-listener CAs), so no part of it is free text from the CLI, the cache or
+# remote.env; and with openssl present the file must parse as an X.509 certificate.
 _tc_is_ca_file() {
-  [[ "$1" =~ ^/[A-Za-z0-9._/-]+$ && -f "$1" ]] && [[ "$(head -c 27 "$1" 2>/dev/null)" == "-----BEGIN CERTIFICATE-----" ]]
+  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+  case "$1" in
+    "$cfg/teamclaude-ca.pem"|"$cfg/teamclaude-ca-bundle.pem"|"$HOME/.config/teamclaude-ca.pem"|"$HOME/.config/teamclaude-ca-bundle.pem") ;;
+    *) return 1 ;;
+  esac
+  [[ "$1" =~ ^/[A-Za-z0-9._/-]+$ && -f "$1" ]] || return 1
+  [[ "$(head -c 27 "$1" 2>/dev/null)" == "-----BEGIN CERTIFICATE-----" ]] || return 1
+  if command -v openssl >/dev/null 2>&1; then openssl x509 -noout -in "$1" >/dev/null 2>&1 || return 1; fi
+  return 0
 }
 # NO_PROXY from policy: the loopback names always, plus each entry that is an IPv4 address or CIDR, an IPv6 literal, or
 # a dotted DNS name. '*' (which would bypass the forwarder) and anything else (a key has no dot) are dropped (r2).
@@ -249,6 +260,9 @@ _tc_env_lines() {
     echo "# ${f} is ignored: the local forwarder on 127.0.0.1:${TC_LOOPBACK_PORT} holds the key (no key in env.sh)"
     _tc_is_ca_file "$tc_ca" && ca=$tc_ca
   fi
+  # r3: nothing inherited from an earlier backend or the old remote mode survives: no API key (it would also drop
+  # Claude Code out of subscription mode), no TC_* remote settings, no ALL_PROXY.
+  echo "unset ANTHROPIC_API_KEY TC_KEY TC_REMOTE TC_SCHEME ALL_PROXY all_proxy"
   if [[ -n "$mitm" ]]; then
     local url="http://127.0.0.1:${TC_LOOPBACK_PORT}"
     echo "export HTTPS_PROXY=${url}"
@@ -262,6 +276,7 @@ _tc_env_lines() {
     echo "unset ANTHROPIC_BASE_URL"
   else
     echo "export ANTHROPIC_BASE_URL=http://localhost:${TC_LOOPBACK_PORT}"
+    echo "unset NO_PROXY no_proxy"   # no proxy in this mode, so no bypass list either
   fi
   [[ -n "$timeout" ]] && echo "export API_TIMEOUT_MS=${timeout}"
   return 0
