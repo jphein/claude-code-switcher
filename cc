@@ -81,12 +81,14 @@ _current_model() {
 _set_model() {
   local model="$1"
   if [[ -f "$SETTINGS" ]]; then
-    python3 - <<PYEOF
-import json
-with open('${SETTINGS}') as f: s = json.load(f)
-s['model'] = '${model}'
-with open('${SETTINGS}', 'w') as f: json.dump(s, f, indent=4)
-PYEOF
+    # The path and the model reach Python as data (environment), never spliced into its source (xreview PR 11 r2).
+    CC_SETTINGS="$SETTINGS" CC_MODEL="$model" python3 -c '
+import json, os
+p = os.environ["CC_SETTINGS"]
+with open(p) as f: s = json.load(f)
+s["model"] = os.environ["CC_MODEL"]
+with open(p, "w") as f: json.dump(s, f, indent=4)
+'
     echo "  ✓ model → ${model}"
   else
     echo "  ⚠ ${SETTINGS} not found — set model manually with /model in Claude Code"
@@ -154,14 +156,28 @@ _write_env() {
         [[ "$provider" == "teamclaude-mitm" ]] && tc_mitm="--mitm"
         local tc_env="${CONFIG_DIR}/teamclaude.env"
         if command -v teamclaude &>/dev/null; then
-          teamclaude env $tc_mitm | _tc_remote_rewrite
-          teamclaude env $tc_mitm > "$tc_env" 2>/dev/null
+          # The CLI's output is data: only allowlisted values are read from it (_tc_env_lines). Its stderr is
+          # dropped, not relayed, so a diagnostic that names a proxy URL or key never reaches the terminal.
+          local tc_raw tc_rc tc_clean
+          tc_raw=$(teamclaude env $tc_mitm 2>/dev/null); tc_rc=$?
+          tc_clean=$(printf '%s\n' "$tc_raw" | _tc_env_lines "$tc_mitm")
+          [[ $tc_rc -ne 0 ]] && echo "# WARNING: teamclaude env exited ${tc_rc}; this is the fixed loopback form"
+          printf '%s\n' "$tc_clean"
+          if [[ $tc_rc -eq 0 ]]; then   # a private temp file, then rename: an existing 0644 cache is replaced, not reused
+            local tc_tmp; tc_tmp=$(mktemp "${tc_env}.XXXXXX") \
+              && printf '%s\n' "$tc_clean" > "$tc_tmp" && chmod 600 "$tc_tmp" && mv -f "$tc_tmp" "$tc_env" \
+              || rm -f "${tc_tmp:-}"
+          else
+            [[ -f "$tc_env" ]] && chmod 600 "$tc_env" 2>/dev/null   # kept for the next run, but never world-readable
+          fi
         elif [[ -f "$tc_env" ]]; then
-          _tc_remote_rewrite < "$tc_env"
+          chmod 600 "$tc_env" 2>/dev/null
+          _tc_env_lines "$tc_mitm" < "$tc_env"
         else
           echo "# WARNING: teamclaude CLI not found and ${tc_env} missing"
           echo "# Install: cd ~/Projects/teamclaude && npm link"
           echo "# Then: cc setup-teamclaude"
+          _tc_env_lines "$tc_mitm" < /dev/null   # the fixed block and its unsets still apply (xreview PR 11 r4)
         fi
         ;;
       ollama)
@@ -180,34 +196,103 @@ _write_env() {
   chmod 600 "$ENV_FILE"
 }
 
-# Remote teamclaude (2026-10-02): when ${CONFIG_DIR}/teamclaude-remote.env exists
-# (TC_REMOTE=host:port, TC_KEY=<proxy clientKey>), point the generated env at that
-# LAN service instead of 127.0.0.1:3456. The key rides as the proxy username
-# (teamclaude reads Proxy-Authorization Basic <key>:). Without the file: unchanged.
-# 2026-10-27: TC_SCHEME=https reaches the proxy's TLS listener (port 3443), so the
-# key no longer crosses the LAN in clear; TC_CA names the CA bundle to trust
-# (the listener CA and the MITM CA together — the proxy's teamclaude-ca-bundle.pem).
-_tc_remote_rewrite() {
+# Remote teamclaude (2026-10-02 to 2026-11-20): cc used to rewrite the loopback URL to
+# scheme://TC_KEY@TC_REMOTE from ${CONFIG_DIR}/teamclaude-remote.env, which put a proxy client key
+# in env.sh and so in every process env (katana leak 2026-11-17). Since 2026-11-06 every client
+# host runs its own forwarder on 127.0.0.1:3456 that holds its key in a 0600 file, so env.sh keeps
+# the loopback form and never carries a key or any URL userinfo. A remote.env left on a host is
+# ignored except TC_CA (a CA bundle path, not a secret), and env.sh says so.
+#
+# _tc_env_lines MITM_FLAG < teamclaude-env-output: env.sh's teamclaude block is GENERATED, not filtered
+# (xreview PR 11 r1). The endpoints are fixed loopback assignments whatever the input says; from the input
+# only three values are read, each kept only when it matches a strict alphabet: the CA path, NO_PROXY and
+# API_TIMEOUT_MS. Any other line (a key export, a remote host, userinfo, an account pin) is dropped.
+TC_LOOPBACK_PORT=3456
+# A CA path is kept only when it names an existing file that starts as a PEM certificate: a key cannot pass as one by
+# its shape alone (xreview PR 11 r2).
+# r3: the path must also be one of teamclaude's own CA files in the user's config dir (teamclaude-ca.pem, the MITM
+# CA; teamclaude-ca-bundle.pem, MITM + TLS-listener CAs), so no part of it is free text from the CLI, the cache or
+# remote.env; and the file must parse as an X.509 certificate. r4: without openssl nothing can parse it, so no CA
+# line is written (fail closed; claude then trusts only its own roots and a MITM proxy's TLS fails loudly).
+_tc_is_ca_file() {
+  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+  case "$1" in
+    "$cfg/teamclaude-ca.pem"|"$cfg/teamclaude-ca-bundle.pem"|"$HOME/.config/teamclaude-ca.pem"|"$HOME/.config/teamclaude-ca-bundle.pem") ;;
+    *) return 1 ;;
+  esac
+  [[ "$1" =~ ^/[A-Za-z0-9._/-]+$ && -f "$1" ]] || return 1
+  [[ "$(head -c 27 "$1" 2>/dev/null)" == "-----BEGIN CERTIFICATE-----" ]] || return 1
+  command -v openssl >/dev/null 2>&1 || return 1
+  openssl x509 -noout -in "$1" >/dev/null 2>&1 || return 1
+  return 0
+}
+# NO_PROXY from policy: the loopback names always, plus each entry that is an IPv4 address or CIDR, an IPv6 literal, or
+# a dotted DNS name. '*' (which would bypass the forwarder) and anything else (a key has no dot) are dropped (r2).
+_tc_no_proxy() {
+  local out="localhost,127.0.0.1,::1" e parts=()
+  IFS=',' read -r -a parts <<<"$1"   # read, not an unquoted expansion: a '*' entry must not glob
+  for e in "${parts[@]}"; do
+    case ",$out," in *",$e,"*) continue ;; esac
+    if [[ "$e" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ \
+       || "$e" =~ ^\.?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ \
+       || "$e" =~ ^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$ ]]; then
+      out="$out,$e"
+    fi
+  done
+  printf '%s' "$out"
+}
+_tc_env_lines() {
+  local mitm="$1" line v ca="" noproxy="" timeout=""
+  while IFS= read -r line; do
+    case "$line" in
+      "export NODE_EXTRA_CA_CERTS="*)
+        v=${line#export NODE_EXTRA_CA_CERTS=}; v=${v#\'}; v=${v%\'}
+        _tc_is_ca_file "$v" && ca=$v ;;
+      "export NO_PROXY="*)
+        v=${line#export NO_PROXY=}; v=${v#\'}; v=${v%\'}
+        noproxy=$(_tc_no_proxy "$v") ;;
+      "export API_TIMEOUT_MS="*)
+        v=${line#export API_TIMEOUT_MS=}
+        [[ "$v" =~ ^[0-9]{1,9}$ ]] && timeout=$v ;;
+    esac
+  done
   local f="${CONFIG_DIR}/teamclaude-remote.env"
   if [[ -f "$f" ]]; then
-    local TC_REMOTE TC_KEY TC_SCHEME TC_CA; source "$f"
-    local scheme="${TC_SCHEME:-http}"
-    if [[ "$scheme" != http && "$scheme" != https ]]; then
-      echo "# WARNING: TC_SCHEME must be http or https (got '${scheme}'); using http"
-      scheme=http
-    fi
-    local ca_rule=()
-    [[ -n "${TC_CA:-}" ]] && ca_rule=(-e "s#^export NODE_EXTRA_CA_CERTS=.*#export NODE_EXTRA_CA_CERTS=${TC_CA}#")
-    sed -e "s#http://127\.0\.0\.1:3456#${scheme}://${TC_KEY}@${TC_REMOTE}#g" \
-        -e "s#http://localhost:3456#${scheme}://${TC_REMOTE}#g" \
-        "${ca_rule[@]}"
-  else
-    cat
+    local tc_ca
+    tc_ca=$(sed -n 's/^TC_CA=//p' "$f" | tail -1 | tr -d "\"'")
+    echo "# ${f} is ignored: the local forwarder on 127.0.0.1:${TC_LOOPBACK_PORT} holds the key (no key in env.sh)"
+    _tc_is_ca_file "$tc_ca" && ca=$tc_ca
   fi
+  # r3: nothing inherited from an earlier backend or the old remote mode survives: no API key (it would also drop
+  # Claude Code out of subscription mode), no TC_* remote settings, no ALL_PROXY.
+  echo "unset ANTHROPIC_API_KEY TC_KEY TC_REMOTE TC_SCHEME ALL_PROXY all_proxy"
+  if [[ -n "$mitm" ]]; then
+    local url="http://127.0.0.1:${TC_LOOPBACK_PORT}"
+    echo "export HTTPS_PROXY=${url}"
+    echo "export HTTP_PROXY=${url}"
+    echo "export https_proxy=${url}"
+    echo "export http_proxy=${url}"
+    noproxy=${noproxy:-$(_tc_no_proxy "")}
+    echo "export NO_PROXY='${noproxy}'"
+    echo "export no_proxy='${noproxy}'"
+    [[ -n "$ca" ]] && echo "export NODE_EXTRA_CA_CERTS='${ca}'"
+    echo "unset ANTHROPIC_BASE_URL"
+  else
+    echo "export ANTHROPIC_BASE_URL=http://localhost:${TC_LOOPBACK_PORT}"
+    echo "unset NO_PROXY no_proxy"   # no proxy in this mode, so no bypass list either
+  fi
+  [[ -n "$timeout" ]] && echo "export API_TIMEOUT_MS=${timeout}"
+  return 0
 }
 
 _probe_http() {
   curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$@" 2>/dev/null || echo "000"
+}
+
+# A probe of the local forwarder: no ~/.curlrc (-q must come first), no proxy from the environment, a literal
+# loopback address, and nothing that could carry a key (xreview PR 11 r1).
+_probe_loopback() {
+  curl -q -s -o /dev/null -w "%{http_code}" --max-time 10 --noproxy '*' "http://127.0.0.1:${TC_LOOPBACK_PORT}$1" 2>/dev/null || echo "000"
 }
 
 _status_label() {
@@ -235,14 +320,9 @@ _check() {
   names+=("teams"); statuses+=("skip:OAuth (use 'claude')")
 
   # teamclaude — probe the control endpoint (works for both reverse-proxy and MITM)
-  local tc_port=3456
   local code
-  if [[ -f "${CONFIG_DIR}/teamclaude-remote.env" ]]; then
-    local TC_REMOTE TC_KEY; source "${CONFIG_DIR}/teamclaude-remote.env"
-    code=$(_probe_http -H "x-api-key: ${TC_KEY}" "http://${TC_REMOTE}/teamclaude/status")
-  else
-    code=$(_probe_http "http://localhost:${tc_port}/teamclaude/status")
-  fi
+  # the local forwarder answers for the remote proxy; no key is sent from here (row d3d3cc19)
+  code=$(_probe_loopback /teamclaude/status)
   names+=("teamclaude"); statuses+=("$code")
 
   # direct
@@ -629,7 +709,8 @@ case "$CMD" in
     echo "teamclaude" > "$ACTIVE_FILE"
     _write_env "$provider"
     tc_model=$(sed -n "s/^#\s*TEAMCLAUDE_MODEL=//p" "${CONFIG_DIR}/teamclaude.env" 2>/dev/null | tail -1)
-    [[ -n "$tc_model" ]] && _set_model "$tc_model"
+    # a model id, nothing else: the cache is text a key could sit in (xreview PR 11 r2)
+    [[ "$tc_model" =~ ^claude-[a-z0-9.-]{1,60}(\[1m\])?$ ]] && _set_model "$tc_model"
     echo ""
     echo "  → Switched to teamclaude (${mode_label} :3456)"
     if [[ "${CC_AUTO_SOURCE:-}" != "1" ]]; then
