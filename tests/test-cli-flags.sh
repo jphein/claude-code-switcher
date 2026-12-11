@@ -124,18 +124,89 @@ echo "a failing command under --json"
 fresh_home; run account nosuch --json
 check "exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
 
-echo "the sandbox is private and removed even when the run fails"
-fresh_home; mkdir -p "$H/bin2"; printf '#!/bin/sh\nexit 3\n' > "$H/bin/python3"; chmod +x "$H/bin/python3"
+echo "the sandbox is removed even when the report fails"
+# a python3 that fails only the report (its program reads CC_REAL), so the switch itself succeeds in the sandbox
+fresh_home; printf '#!/bin/sh\ncase "$*" in *CC_REAL*) exit 3 ;; esac\nexec /usr/bin/python3 "$@"\n' > "$H/bin/python3"; chmod +x "$H/bin/python3"
 run --dry-run sonnet
 check "no sandbox left after a failed run" '[ -z "$(ls -A "$H/.config/claude-code" | grep -i dry)" ]'
 check "a failed report exits non-zero and says so" '[ $RC -ne 0 ] && grep -q "report failed" "$H/err" && [ ! -s "$H/out" ]'
 
-echo "a sandbox a killed run left (over an hour old) is swept; a fresh one is not"
-fresh_home; mkdir -p "$H/.config/claude-code/.dry-run.old1" "$H/.config/claude-code/.dry-run.new1"
-touch -d '2 hours ago' "$H/.config/claude-code/.dry-run.old1"
+echo "the sweep takes only cc's own sandboxes whose run is gone (xreview #15 r1 #4)"
+fresh_home; C="$H/.config/claude-code"
+sleep 0 & dead=$!; wait "$dead"
+mkdir -p "$C/.dry-run.dead01" "$C/.dry-run.live01" "$C/.dry-run.noown1" "$C/.dry-run.archive" "$C/.dry-run.badpid"
+echo "$dead" > "$C/.dry-run.dead01/owner"; echo "$$" > "$C/.dry-run.live01/owner"; echo "$dead" > "$C/.dry-run.archive/owner"
+echo 'x; rm -rf ~' > "$C/.dry-run.badpid/owner"
+touch -d '2 days ago' "$C"/.dry-run.*
 run --dry-run sonnet
-check "old sandbox swept" '[ ! -e "$H/.config/claude-code/.dry-run.old1" ]'
-check "fresh sandbox (another run's) kept" '[ -d "$H/.config/claude-code/.dry-run.new1" ]'
+check "a sandbox whose run is gone is swept" '[ ! -e "$C/.dry-run.dead01" ]'
+check "a sandbox whose run is alive is kept, however old" '[ -d "$C/.dry-run.live01" ]'
+check "a directory without an owner file is kept" '[ -d "$C/.dry-run.noown1" ]'
+check "a directory of another name shape is kept" '[ -d "$C/.dry-run.archive" ]'
+check "an owner file that is not a pid is kept" '[ -d "$C/.dry-run.badpid" ]'
+
+echo "no config entry can collide with the settings copy (xreview #15 r1 #1)"
+fresh_home; C="$H/.config/claude-code"
+echo REAL-CFG-SETTINGS > "$C/settings.json"; echo REAL-ABSENT > "$C/settings.absent"; echo '{"model": "real-ja"}' > "$C/settings.json.absent"   # JSON, so a write-through would succeed
+before=$(snap); run haiku --dry-run
+check "with ~/.claude/settings.json: nothing written" '[ $RC -eq 0 ] && [ "$(snap)" = "$before" ]'
+rm "$H/.claude/settings.json"; before=$(snap); run haiku --dry-run
+check "without it: nothing written" '[ "$(snap)" = "$before" ]'
+
+echo "an Ollama model is a name, never sed text (xreview #15 r1 #2)"
+fresh_home; printf 'export OLLAMA_MODEL="qwen3-coder"\n' > "$H/.config/claude-code/ollama.env"
+evil=$(printf 'x"|\nw %s/pwned\n#' "$H")
+before=$(snap); run --dry-run ollama "$evil"
+check "dry run: refused (exit 2), nothing written" '[ $RC -eq 2 ] && [ ! -e "$H/pwned" ] && [ "$(snap)" = "$before" ]'
+run ollama "$evil"
+check "real run: refused (exit 2), no file written by sed" '[ $RC -eq 2 ] && [ ! -e "$H/pwned" ] && [ "$(snap)" = "$before" ]'
+run ollama deepseek-r1:70b
+check "a real model name still works" '[ $RC -eq 0 ] && grep -q "OLLAMA_MODEL=\"deepseek-r1:70b\"" "$H/.config/claude-code/ollama.env"'
+
+echo "foundry.env is data, never sourced (xreview #15 r1 #3)"
+fresh_home; F="$H/.config/claude-code/foundry.env"
+printf 'export ANTHROPIC_FOUNDRY_API_KEY="$(touch %s/pwned2)FAKEKEY_sub"\nexport ANTHROPIC_FOUNDRY_API_KEY =FAKEKEY_bad\n' "$H" > "$F"
+before=$(snap); run --dry-run foundry
+check "dry run: no command in it ran" '[ ! -e "$H/pwned2" ] && [ "$(snap)" = "$before" ]'
+check "dry run: no value from it on stdout or stderr" '! grep -q "FAKEKEY" "$H/out" "$H/err"'
+run foundry
+check "real run: no command in it ran" '[ ! -e "$H/pwned2" ]'
+check "real run: no value from it on stdout or stderr" '! grep -q "FAKEKEY" "$H/out" "$H/err"'
+check "real run: the bad value is not in env.sh" '! grep -q "FAKEKEY" "$H/.config/claude-code/env.sh"'
+printf '# Azure AI Foundry credentials (sourced by cc foundry)\nexport ANTHROPIC_FOUNDRY_BASE_URL="https://res.services.ai.azure.com/anthropic"\nexport ANTHROPIC_FOUNDRY_API_KEY="%s"\n' "$SECRET" > "$F"
+run foundry
+check "setup-foundry's file: key and base URL reach env.sh" 'grep -q "^export ANTHROPIC_FOUNDRY_API_KEY=$SECRET\$" "$H/.config/claude-code/env.sh" && grep -q "^export ANTHROPIC_FOUNDRY_BASE_URL=https://res.services.ai.azure.com/anthropic\$" "$H/.config/claude-code/env.sh"'
+check "and the key is not printed" '! grep -q "$SECRET" "$H/out" "$H/err"'
+
+echo "a dry run on a fresh HOME makes no config dir (xreview #15 r1 #5)"
+fresh_home; rm -rf "$H/.config"
+run --dry-run direct
+check "dry run: exit 0, no ~/.config/claude-code made" '[ $RC -eq 0 ] && [ ! -e "$H/.config/claude-code" ]'
+run --dry-run setup-direct
+check "refused dry run: no ~/.config/claude-code made" '[ $RC -eq 2 ] && [ ! -e "$H/.config/claude-code" ]'
+
+echo "a failed write fails the switch, with no JSON and no plan (xreview #15 r1 #6)"
+fresh_home; echo '{not json' > "$H/.claude/settings.json"
+run sonnet --json
+check "real run: exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+run --dry-run sonnet
+check "dry run: exit 1, nothing on stdout, says it would fail" '[ $RC -eq 1 ] && [ ! -s "$H/out" ] && grep -q "would fail" "$H/err"'
+if [ "$(id -u)" != 0 ]; then
+  fresh_home; chmod 444 "$H/.config/claude-code/active-backend"
+  run direct --json
+  check "an unwritable active-backend: exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+else
+  echo "  SKIP  the unwritable-file case needs an unprivileged user"
+fi
+
+echo "account NAME after a provider switch exports the account (xreview #15 r1 #7)"
+fresh_home; run direct; before=$(snap)
+run --dry-run account team2 --json
+check "dry run: plans CLAUDE_CONFIG_DIR, writes nothing" '[ "$(js "\"CLAUDE_CONFIG_DIR\" in d[\"env\"][\"changed\"]")" = True ] && [ "$(snap)" = "$before" ]'
+run account team2
+check "real run: env.sh exports the real account path" 'grep -qx "export CLAUDE_CONFIG_DIR=$H/.config/claude-code/accounts/team2" "$H/.config/claude-code/env.sh"'
+run account default
+check "a second account replaces the first" '[ "$(grep -c "^export CLAUDE_CONFIG_DIR=" "$H/.config/claude-code/env.sh")" = 1 ] && grep -qx "export CLAUDE_CONFIG_DIR=$H/.claude" "$H/.config/claude-code/env.sh"'
 
 echo
 echo "$pass passed, $fail failed"

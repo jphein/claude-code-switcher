@@ -10,8 +10,7 @@ ACTIVE_FILE="${CONFIG_DIR}/active-backend"
 ENV_FILE="${CONFIG_DIR}/env.sh"
 SETTINGS="${HOME}/.claude/settings.json"
 GCLOUD=$(command -v gcloud 2>/dev/null || echo "${HOME}/google-cloud-sdk/bin/gcloud")
-
-mkdir -p "$CONFIG_DIR"
+CC_REAL_CONFIG_DIR=$CONFIG_DIR   # account paths resolve here, also in a dry run
 
 # ── Global flags ──────────────────────────────────────────────────────────────
 # --json and --dry-run are taken out wherever they stand, so a subcommand's own arguments keep their places
@@ -25,6 +24,26 @@ for _a in "$@"; do
   esac
 done
 set -- "${_cc_args[@]}"
+CMD="${1:-status}"
+
+# Which commands take which flag. Writers: every switch. Read-only: status, version, account (list), usage (its own
+# --json). Anything else (setup-* prompt and write keys; check/scan may bill) refuses the flag it cannot honour.
+# All of this runs before anything is written (xreview #15 r1 #5).
+case "$CMD" in
+  teams|direct|bedrock|vertex|foundry|teamclaude|ollama|opus|opus45|sonnet|sonnet45|haiku) _cc_writes=1 ;;
+  account) [[ -n "${2:-}" ]] && _cc_writes=1 || _cc_writes=0 ;;
+  status|version|usage) _cc_writes=0 ;;
+  *) _cc_writes=x ;;
+esac
+if [[ $CC_JSON -eq 1 && ( $_cc_writes == x || $CMD == account && $_cc_writes -eq 0 ) ]]; then
+  echo "cc: --json is not supported for '${CMD}' (status, version, usage and the switch commands take it)" >&2; exit 2
+fi
+if [[ $CC_DRY -eq 1 && ( $_cc_writes == x || $CMD == usage ) ]]; then
+  echo "cc: --dry-run is not supported for '${CMD}' (the switch commands, teamclaude, ollama and account NAME take it)" >&2; exit 2
+fi
+[[ $CC_DRY -eq 1 && $_cc_writes == 1 ]] || CC_DRY=0   # on a read-only command a dry run is the command itself
+_cc_failed=0                                         # set by any write that fails; the run then exits 1, no JSON
+[[ $CC_DRY -eq 1 ]] || mkdir -p "$CONFIG_DIR"        # a dry run writes nothing outside its sandbox, not even this
 
 # ── Model IDs per provider ───────────────────────────────────────────────────
 _opus_model() {
@@ -98,14 +117,19 @@ _set_model() {
   local model="$1"
   if [[ -f "$SETTINGS" ]]; then
     # The path and the model reach Python as data (environment), never spliced into its source (xreview PR 11 r2).
-    CC_SETTINGS="$SETTINGS" CC_MODEL="$model" python3 -c '
+    if CC_SETTINGS="$SETTINGS" CC_MODEL="$model" python3 -c '
 import json, os
 p = os.environ["CC_SETTINGS"]
 with open(p) as f: s = json.load(f)
 s["model"] = os.environ["CC_MODEL"]
 with open(p, "w") as f: json.dump(s, f, indent=4)
-'
-    echo "  ✓ model → ${model}"
+' 2>/dev/null; then
+      echo "  ✓ model → ${model}"
+    else
+      # (xreview #15 r1 #6) a settings file that is not JSON, or cannot be written, fails the switch
+      echo "  ✗ could not write the model to ${SETTINGS} (not JSON, or not writable)" >&2
+      _cc_failed=1; return 1
+    fi
   else
     echo "  ⚠ ${SETTINGS} not found — set model manually with /model in Claude Code"
   fi
@@ -134,24 +158,23 @@ _write_env() {
         echo "export ANTHROPIC_VERTEX_PROJECT_ID=${proj}"
         ;;
       foundry)
-        # Azure AI Foundry — use official CLAUDE_CODE_USE_FOUNDRY mode
-        local foundry_env="${CONFIG_DIR}/foundry.env"
-        if [[ -f "$foundry_env" ]]; then
-          # shellcheck disable=SC1090
-          source "$foundry_env"
-        fi
+        # Azure AI Foundry — use official CLAUDE_CODE_USE_FOUNDRY mode. foundry.env is read as data, never sourced
+        # (xreview #15 r1 #3): sourcing ran whatever the file held, in this process and in a dry run. A value in the
+        # file wins over the same variable already in the environment, as it did when the file was sourced.
+        local f_res f_url f_key
+        f_res=$(_foundry_get ANTHROPIC_FOUNDRY_RESOURCE); f_res=${f_res:-${ANTHROPIC_FOUNDRY_RESOURCE:-}}
+        # setup-foundry saves a URL as ANTHROPIC_FOUNDRY_BASE_URL; AZURE_FOUNDRY_ENDPOINT is the older name
+        f_url=$(_foundry_get ANTHROPIC_FOUNDRY_BASE_URL); [[ -n "$f_url" ]] || f_url=$(_foundry_get AZURE_FOUNDRY_ENDPOINT)
+        f_url=${f_url:-${ANTHROPIC_FOUNDRY_BASE_URL:-${AZURE_FOUNDRY_ENDPOINT:-}}}
+        f_key=$(_foundry_get ANTHROPIC_FOUNDRY_API_KEY); [[ -n "$f_key" ]] || f_key=$(_foundry_get AZURE_ANTHROPIC_API_KEY)
+        f_key=${f_key:-${ANTHROPIC_FOUNDRY_API_KEY:-${AZURE_ANTHROPIC_API_KEY:-}}}
         echo "export CLAUDE_CODE_USE_FOUNDRY=1"
-        if [[ -n "${ANTHROPIC_FOUNDRY_RESOURCE:-}" ]]; then
-          echo "export ANTHROPIC_FOUNDRY_RESOURCE=${ANTHROPIC_FOUNDRY_RESOURCE}"
-        elif [[ -n "${AZURE_FOUNDRY_ENDPOINT:-}" ]]; then
-          echo "export ANTHROPIC_FOUNDRY_BASE_URL=${AZURE_FOUNDRY_ENDPOINT}"
+        if [[ -n "$f_res" ]]; then
+          printf 'export ANTHROPIC_FOUNDRY_RESOURCE=%q\n' "$f_res"
+        elif [[ -n "$f_url" ]]; then
+          printf 'export ANTHROPIC_FOUNDRY_BASE_URL=%q\n' "$f_url"
         fi
-        if [[ -n "${ANTHROPIC_FOUNDRY_API_KEY:-}" ]]; then
-          echo "export ANTHROPIC_FOUNDRY_API_KEY=${ANTHROPIC_FOUNDRY_API_KEY}"
-        elif [[ -n "${AZURE_ANTHROPIC_API_KEY:-}" ]]; then
-          # Legacy: migrate old env var name
-          echo "export ANTHROPIC_FOUNDRY_API_KEY=${AZURE_ANTHROPIC_API_KEY}"
-        fi
+        [[ -n "$f_key" ]] && printf 'export ANTHROPIC_FOUNDRY_API_KEY=%q\n' "$f_key"
         ;;
       direct)
         # Source saved API key if available
@@ -209,8 +232,28 @@ _write_env() {
         echo "export ANTHROPIC_DEFAULT_HAIKU_MODEL=$(_ollama_haiku_model)"
         ;;
     esac
-  } > "$ENV_FILE"
-  chmod 600 "$ENV_FILE"
+  } > "$ENV_FILE" || _cc_failed=1
+  chmod 600 "$ENV_FILE" 2>/dev/null || _cc_failed=1
+}
+
+# _foundry_get NAME: the value of NAME in foundry.env, read as data (`[export ]NAME=value`, the value optionally in one
+# pair of quotes, the last assignment winning). A value is kept only when it is a plain token (letters, digits and
+# . _ : / + = ~ % @ ? & , -); anything else is skipped with a warning that names the variable, never the value.
+_foundry_get() {
+  local want=$1 file="${CONFIG_DIR}/foundry.env" line val out=""
+  local re_line='^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
+  local re_dq='^"(.*)"$' re_sq="^'(.*)'\$" re_ok='^[A-Za-z0-9._:/+=~%@?&,-]{1,1024}$'
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ $re_line ]] || continue
+    [[ "${BASH_REMATCH[2]}" == "$want" ]] || continue
+    val=${BASH_REMATCH[3]}
+    val=${val%"${val##*[![:space:]]}"}
+    if [[ "$val" =~ $re_dq || "$val" =~ $re_sq ]]; then val=${BASH_REMATCH[1]}; fi
+    if [[ "$val" =~ $re_ok ]]; then out=$val
+    else echo "cc: foundry.env: ${want} is not a plain value; skipped" >&2; out=""; fi
+  done < "$file"
+  printf '%s' "$out"
 }
 
 # Remote teamclaude (2026-10-02 to 2026-11-20): cc used to rewrite the loopback URL to
@@ -759,35 +802,57 @@ print(json.dumps({"ok": True, "dry_run": False, "command": e["CC_J_CMD"], "provi
 }
 
 # The dry-run sandbox lives inside the config dir (mode 0700), so the copies it holds (env.sh can carry an API key)
-# get the same protection as the originals and never land in /tmp. Files cc writes are copied in; everything else is
-# a symlink, read-only for cc. settings.json is copied in. The sandbox is removed on any exit.
+# get the same protection as the originals and never land in /tmp. Its root holds only owner (this run's pid), cfg/
+# and the settings copy; config entries go into cfg/ only, so none can collide with the settings copy (xreview #15 r1
+# #1). In cfg/, the files cc writes are copied in and everything else is a symlink, read-only for cc. With no config
+# dir there is nothing to protect and the real dir is not made: the sandbox goes to the runtime dir. It is removed on
+# any exit; one a SIGKILLed run left is swept by the next dry run (_dry_sweep).
 _dry_setup() {
   _cc_real_cfg=$CONFIG_DIR; _cc_real_settings=$SETTINGS
-  # a sandbox older than an hour is one a killed run (SIGKILL skips the trap) left behind
-  find "$CONFIG_DIR" -maxdepth 1 -type d -name '.dry-run.*' -mmin +60 -exec rm -rf {} + 2>/dev/null
-  _cc_sbx=$(mktemp -d "$CONFIG_DIR/.dry-run.XXXXXX") || { echo "cc: cannot make a dry-run sandbox in $CONFIG_DIR" >&2; exit 1; }
-  trap 'rm -rf "$_cc_sbx"' EXIT
+  if [[ -d "$CONFIG_DIR" ]]; then
+    _dry_sweep
+    _cc_sbx=$(mktemp -d "$CONFIG_DIR/.dry-run.XXXXXX") || { echo "cc: cannot make a dry-run sandbox in $CONFIG_DIR" >&2; exit 1; }
+  else
+    _cc_sbx=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/cc-dry-run.XXXXXX") || { echo "cc: cannot make a dry-run sandbox" >&2; exit 1; }
+  fi
+  trap 'rm -rf -- "$_cc_sbx"' EXIT
   trap 'exit 130' INT TERM
-  chmod 700 "$_cc_sbx"
+  chmod 700 "$_cc_sbx" && echo "$$" > "$_cc_sbx/owner" && mkdir "$_cc_sbx/cfg" || exit 1
   local f n
-  for f in "$CONFIG_DIR"/* "$CONFIG_DIR"/.[!.]*; do
-    [[ -e "$f" || -L "$f" ]] || continue
-    n=${f##*/}
-    case "$n" in .dry-run.*) continue ;; esac
-    case "$n" in
-      active-backend|env.sh|teamclaude.env|ollama.env) cp -p "$f" "$_cc_sbx/$n" || exit 1 ;;
-      *) ln -s "$f" "$_cc_sbx/$n" || exit 1 ;;
-    esac
+  if [[ -d "$CONFIG_DIR" ]]; then
+    for f in "$CONFIG_DIR"/* "$CONFIG_DIR"/.[!.]*; do
+      [[ -e "$f" || -L "$f" ]] || continue
+      n=${f##*/}
+      case "$n" in .dry-run.*) continue ;; esac
+      case "$n" in
+        active-backend|env.sh|teamclaude.env|ollama.env) cp -p -- "$f" "$_cc_sbx/cfg/$n" || exit 1 ;;
+        *) ln -s -- "$f" "$_cc_sbx/cfg/$n" || exit 1 ;;
+      esac
+    done
+  fi
+  if [[ -f "$SETTINGS" ]]; then cp -p -- "$SETTINGS" "$_cc_sbx/settings.json" || exit 1; SETTINGS="$_cc_sbx/settings.json"
+  else SETTINGS="$_cc_sbx/settings.absent"; fi
+  CONFIG_DIR="$_cc_sbx/cfg"; ACTIVE_FILE="$CONFIG_DIR/active-backend"; ENV_FILE="$CONFIG_DIR/env.sh"
+}
+
+# A sandbox is swept only when it is provably one of cc's and its run is gone (xreview #15 r1 #4): the exact mktemp
+# name shape, a real directory (no link), an owner file naming a pid that no longer runs. A directory without an owner
+# file, of another name shape, or whose pid runs (even a reused one) is left alone; no age is trusted.
+_dry_sweep() {
+  local d pid
+  for d in "$CONFIG_DIR"/.dry-run.??????; do
+    [[ -d "$d" && ! -L "$d" && -f "$d/owner" && ! -L "$d/owner" ]] || continue
+    pid=$(head -c 16 -- "$d/owner" 2>/dev/null); pid=${pid%$'\n'}
+    [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    kill -0 "$pid" 2>/dev/null && continue
+    rm -rf -- "$d"
   done
-  if [[ -f "$SETTINGS" ]]; then cp -p "$SETTINGS" "$_cc_sbx/settings.json" || exit 1; SETTINGS="$_cc_sbx/settings.json"
-  else SETTINGS="$_cc_sbx/settings.json.absent"; fi
-  CONFIG_DIR=$_cc_sbx; ACTIVE_FILE="$CONFIG_DIR/active-backend"; ENV_FILE="$CONFIG_DIR/env.sh"
 }
 
 # What the sandboxed run changed, against the real files: backend, model, env.sh by variable NAME (values are never
 # printed: env.sh can carry an API key), and the files that would change.
 _dry_report() {
-  CC_REAL="$_cc_real_cfg" CC_SBX="$_cc_sbx" CC_REAL_SETTINGS="$_cc_real_settings" CC_SBX_SETTINGS="$SETTINGS" \
+  CC_REAL="$_cc_real_cfg" CC_SBX="$CONFIG_DIR" CC_REAL_SETTINGS="$_cc_real_settings" CC_SBX_SETTINGS="$SETTINGS" \
   CC_J_CMD="$CMD" CC_J_JSON="$CC_JSON" python3 -c '
 import json, os, re
 e = os.environ
@@ -831,7 +896,7 @@ env = {"set": sorted(aexp), "unset": sorted(auns - set(aexp)),
 files = []
 for n in sorted(os.listdir(S)):
     p = os.path.join(S, n)
-    if n.startswith("settings.json") or os.path.islink(p) or not os.path.isfile(p): continue
+    if os.path.islink(p) or not os.path.isfile(p): continue
     if body(read(p), n) != body(read(os.path.join(R, n)), n): files.append(n)
 if settings(e["CC_SBX_SETTINGS"]) != settings(e["CC_REAL_SETTINGS"]): files.append("settings.json")
 plan = {"dry_run": True, "command": e["CC_J_CMD"],
@@ -854,23 +919,6 @@ print("")
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────
-CMD="${1:-status}"
-
-# Which commands take which flag. Writers: every switch. Read-only: status, version, account (list), usage (its own
-# --json). Anything else (setup-* prompt and write keys; check/scan may bill) refuses the flag it cannot honour.
-case "$CMD" in
-  teams|direct|bedrock|vertex|foundry|teamclaude|ollama|opus|opus45|sonnet|sonnet45|haiku) _cc_writes=1 ;;
-  account) [[ -n "${2:-}" ]] && _cc_writes=1 || _cc_writes=0 ;;
-  status|version|usage) _cc_writes=0 ;;
-  *) _cc_writes=x ;;
-esac
-if [[ $CC_JSON -eq 1 && ( $_cc_writes == x || $CMD == account && $_cc_writes -eq 0 ) ]]; then
-  echo "cc: --json is not supported for '${CMD}' (status, version, usage and the switch commands take it)" >&2; exit 2
-fi
-if [[ $CC_DRY -eq 1 && ( $_cc_writes == x || $CMD == usage ) ]]; then
-  echo "cc: --dry-run is not supported for '${CMD}' (the switch commands, teamclaude, ollama and account NAME take it)" >&2; exit 2
-fi
-[[ $CC_DRY -eq 1 && $_cc_writes == 1 ]] || CC_DRY=0   # on a read-only command a dry run is the command itself
 exec 3>&1
 if [[ $CC_DRY -eq 1 ]]; then
   _dry_setup
@@ -883,7 +931,7 @@ case "$CMD" in
   teams|direct|bedrock|vertex|foundry)
     provider="$CMD"
     model=$(_opus_model "$provider")
-    echo "$provider" > "$ACTIVE_FILE"
+    echo "$provider" > "$ACTIVE_FILE" || _cc_failed=1
     _write_env "$provider"
     _set_model "$model"
     echo ""
@@ -906,7 +954,7 @@ case "$CMD" in
       provider="teamclaude"
       mode_label="reverse proxy"
     fi
-    echo "teamclaude" > "$ACTIVE_FILE"
+    echo "teamclaude" > "$ACTIVE_FILE" || _cc_failed=1
     _write_env "$provider"
     tc_model=$(sed -n "s/^#\s*TEAMCLAUDE_MODEL=//p" "${CONFIG_DIR}/teamclaude.env" 2>/dev/null | tail -1)
     # a model id, nothing else: the cache is text a key could sit in (xreview PR 11 r2)
@@ -923,12 +971,19 @@ case "$CMD" in
     provider="ollama"
     # Optional model override: cc ollama deepseek-r1:70b
     if [[ -n "${2:-}" ]]; then
+      # A model name only (xreview #15 r1 #2): it is spliced into the sed program and the heredoc below, so a | or a
+      # newline in it could add a sed command such as `w /some/file`. This alphabet has none of sed's or the shell's
+      # special characters (| & \ " $ ` newline).
+      _ollama_re='^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
+      if [[ ! "$2" =~ $_ollama_re ]]; then
+        echo "  ✗ not an Ollama model name (letters, digits and . _ : / -, at most 128)" >&2; exit 2
+      fi
       ollama_env=$(_ollama_env)
       if [[ -f "$ollama_env" ]]; then
-        sed -i "s|^export OLLAMA_MODEL=.*|export OLLAMA_MODEL=\"${2}\"|" "$ollama_env"
+        sed -i "s|^export OLLAMA_MODEL=.*|export OLLAMA_MODEL=\"${2}\"|" "$ollama_env" || _cc_failed=1
       else
         mkdir -p "$CONFIG_DIR"
-        cat > "$ollama_env" <<EOF
+        cat > "$ollama_env" <<EOF || _cc_failed=1
 export OLLAMA_URL="http://localhost:11434"
 export OLLAMA_MODEL="${2}"
 export OLLAMA_OPUS_MODEL="${2}"
@@ -939,7 +994,7 @@ EOF
       fi
     fi
     ollama_model=$(_ollama_default_model)
-    echo "$provider" > "$ACTIVE_FILE"
+    echo "$provider" > "$ACTIVE_FILE" || _cc_failed=1
     _write_env "$provider"
     _set_model "$ollama_model"
     echo ""
@@ -1153,8 +1208,8 @@ EOF
     acct_dir=""
     if [[ "$name" == "default" ]]; then
       acct_dir="${HOME}/.claude"
-    elif [[ -d "${CONFIG_DIR}/accounts/${name}" ]]; then
-      acct_dir="${CONFIG_DIR}/accounts/${name}"
+    elif [[ -d "${CC_REAL_CONFIG_DIR}/accounts/${name}" ]]; then
+      acct_dir="${CC_REAL_CONFIG_DIR}/accounts/${name}"
     elif [[ "$name" == ccs:* && -d "${HOME}/.ccs/instances/${name#ccs:}" ]]; then
       acct_dir="${HOME}/.ccs/instances/${name#ccs:}"
     elif [[ -d "${HOME}/.ccs/instances/${name}" ]]; then
@@ -1164,11 +1219,15 @@ EOF
       echo "  Run 'cc account' to list available accounts." >&2
       exit 1
     fi
-    # Write CLAUDE_CONFIG_DIR into env.sh (append to existing provider config)
-    if grep -q CLAUDE_CONFIG_DIR "$ENV_FILE" 2>/dev/null; then
-      sed -i "s|^export CLAUDE_CONFIG_DIR=.*|export CLAUDE_CONFIG_DIR=${acct_dir}|" "$ENV_FILE"
+    # Write CLAUDE_CONFIG_DIR into env.sh: every earlier export of it is dropped and one is appended, quoted, never
+    # through sed. The `unset CLAUDE_CONFIG_DIR` line _write_env writes is not an export: an older cc took it for one
+    # and appended nothing, so the switch did nothing (xreview #15 r1 #7).
+    if _acct_tmp=$(mktemp "${ENV_FILE}.XXXXXX"); then
+      if { [[ -f "$ENV_FILE" ]] && grep -v '^export CLAUDE_CONFIG_DIR=' "$ENV_FILE"; printf 'export CLAUDE_CONFIG_DIR=%q\n' "$acct_dir"; } > "$_acct_tmp" \
+         && chmod 600 "$_acct_tmp" && mv -f -- "$_acct_tmp" "$ENV_FILE"; then :
+      else rm -f -- "$_acct_tmp"; _cc_failed=1; fi
     else
-      echo "export CLAUDE_CONFIG_DIR=${acct_dir}" >> "$ENV_FILE"
+      _cc_failed=1
     fi
     echo ""
     echo "  → Account: ${name} (${acct_dir})"
@@ -1231,6 +1290,11 @@ EOF
 esac
 
 # ── After a switch: the dry-run plan, or the --json result ────────────────────
+if [[ $_cc_failed -ne 0 ]]; then
+  if [[ $CC_DRY -eq 1 ]]; then echo "cc --dry-run: this switch would fail (see above); nothing was written" >&2
+  else echo "cc: the switch did not complete (see above)" >&2; fi
+  exit 1
+fi
 if [[ $CC_DRY -eq 1 ]]; then
   _dry_report >&3 || { echo "cc: the dry-run report failed; nothing was written" >&2; exit 1; }
 elif [[ $CC_JSON -eq 1 && $_cc_writes == 1 ]]; then
