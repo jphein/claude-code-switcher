@@ -166,7 +166,8 @@ _write_env() {
   # returns its LAST line's status, so an earlier failed write (ENOSPC, EFBIG) went unseen. A body whose sources could
   # not be read is not written at all, and the env.sh already there stays.
   if ! body=$(_env_body "$provider"); then _cc_failed=1; return 1; fi
-  printf '%s\n' "$body" > "$ENV_FILE" || _cc_failed=1
+  # a write that failed leaves the file's mode alone too (a read-only env.sh stays read-only)
+  printf '%s\n' "$body" > "$ENV_FILE" || { _cc_failed=1; return 1; }
   chmod 600 "$ENV_FILE" 2>/dev/null || _cc_failed=1
 }
 
@@ -890,12 +891,20 @@ _dry_setup() {
       n=${f##*/}
       case "$n" in .dry-run.*) continue ;; esac
       case "$n" in
-        active-backend|env.sh|teamclaude.env|ollama.env) cp -p -- "$f" "$_cc_sbx/cfg/$n" || exit 1 ;;
+        active-backend|env.sh|teamclaude.env|ollama.env)
+          cp -p -- "$f" "$_cc_sbx/cfg/$n" || exit 1
+          [[ -w "$f" ]] || chmod a-w -- "$_cc_sbx/cfg/$n" || exit 1 ;;
         *) ln -s -- "$f" "$_cc_sbx/cfg/$n" || exit 1 ;;
       esac
     done
   fi
-  if [[ -f "$SETTINGS" ]]; then cp -p -- "$SETTINGS" "$_cc_sbx/settings.json" || exit 1; SETTINGS="$_cc_sbx/settings.json"
+  # A copy is ours, whoever owns the original (cp -p keeps no owner for an unprivileged caller): what this user cannot
+  # write for real, the sandbox does not let it write either, so the plan fails where the switch would (xreview #15
+  # r14: a root-owned 0644 settings.json). A config dir it cannot add files to already stops the dry run at its mktemp.
+  if [[ -f "$SETTINGS" ]]; then
+    cp -p -- "$SETTINGS" "$_cc_sbx/settings.json" || exit 1
+    [[ -w "$SETTINGS" ]] || chmod a-w -- "$_cc_sbx/settings.json" || exit 1
+    SETTINGS="$_cc_sbx/settings.json"
   else SETTINGS="$_cc_sbx/settings.absent"; fi
   CONFIG_DIR="$_cc_sbx/cfg"; ACTIVE_FILE="$CONFIG_DIR/active-backend"; ENV_FILE="$CONFIG_DIR/env.sh"
 }

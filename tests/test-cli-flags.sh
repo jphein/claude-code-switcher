@@ -219,6 +219,37 @@ for c in status version; do
   check "read-only $c --json: exit 0, JSON, no ~/.config/claude-code made (xreview #15 r9 #2)" '[ $RC -eq 0 ] && valid_json && [ ! -e "$H/.config/claude-code" ]'
 done
 
+echo "what this user cannot write for real, the dry run cannot write either (xreview #15 r14)"
+if [ "$(id -u)" -ne 0 ]; then
+  # a settings.json owned by someone else: this user's copy of it is writable whatever its mode. The cp stub stands in
+  # for that (an unprivileged cp -p keeps no owner), so the sandbox's copy comes out writable.
+  fresh_home; chmod 444 "$H/.claude/settings.json"
+  printf '#!/bin/sh\nfor a; do last=$a; done\n/bin/cp "$@" && /bin/chmod u+w "$last"\n' > "$H/bin/cp"; chmod +x "$H/bin/cp"
+  run sonnet --json
+  check "real run on an unwritable settings.json: exit 1 (control)" '[ $RC -eq 1 ]'
+  run sonnet --dry-run --json
+  check "the dry run: exit 1, no plan" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+  chmod 644 "$H/.claude/settings.json"; run sonnet --dry-run --json
+  check "a writable settings.json still plans (the stub cp in use)" '[ $RC -eq 0 ] && valid_json'
+  fresh_home; chmod 444 "$H/.config/claude-code/env.sh"
+  printf '#!/bin/sh\nfor a; do last=$a; done\n/bin/cp "$@" && /bin/chmod u+w "$last"\n' > "$H/bin/cp"; chmod +x "$H/bin/cp"
+  run direct --json
+  check "real run on an unwritable env.sh: exit 1 (control), env.sh still read-only" '[ $RC -eq 1 ] && [ "$(stat -c %a "$H/.config/claude-code/env.sh")" = 444 ]'
+  run direct --dry-run --json
+  check "the dry run on it: exit 1, no plan" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+  # a config dir this user cannot add files to: the real switch cannot create ollama.env, so the plan cannot either
+  fresh_home; chmod 500 "$H/.config/claude-code"
+  run ollama mymodel --json
+  check "real run in an unwritable config dir: exit 1 (control)" '[ $RC -eq 1 ]'
+  run ollama mymodel --dry-run --json
+  check "the dry run: exit 1, no plan, no sandbox left" '[ $RC -eq 1 ] && [ ! -s "$H/out" ] && [ -z "$(ls -A "$H/.config/claude-code" | grep -i dry)" ]'
+  chmod 700 "$H/.config/claude-code"
+  run sonnet --dry-run
+  check "a plan after that run leaves no sandbox" '[ $RC -eq 0 ] && [ -z "$(ls -A "$H/.config/claude-code" | grep -i dry)" ]'
+else
+  echo "  SKIP  the unwritable-file cases need an unprivileged user"
+fi
+
 echo "a config dir that cannot be made stops a switch before anything (xreview #15 r9 #2)"
 fresh_home; rm -rf "$H/.config"; touch "$H/.config"   # a regular file where the dir's parent should be
 run direct --json
