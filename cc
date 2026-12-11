@@ -854,7 +854,7 @@ _dry_setup() {
   fi
   trap 'rm -rf -- "$_cc_sbx"' EXIT
   trap 'exit 130' INT TERM
-  chmod 700 "$_cc_sbx" && printf '%s %s %s\n' "$$" "$(_cc_boot)" "$(_cc_pidns)" > "$_cc_sbx/owner" \
+  chmod 700 "$_cc_sbx" && printf 'cc-owner-1 %s %s %s\n' "$$" "$(_cc_boot)" "$(_cc_pidns)" > "$_cc_sbx/owner" \
     && mkdir "$_cc_sbx/cfg" || exit 1
   local f n
   if [[ -d "$CONFIG_DIR" ]]; then
@@ -876,7 +876,8 @@ _dry_setup() {
 # A sandbox is swept only when it is provably one of cc's and its run is gone (xreview #15 r1 #4): the exact mktemp
 # name shape, a real directory (no link) owned by this user, an owner file (no link, ours) naming a pid for which the
 # kernel answers "no such process". A pid that runs (even a reused one) or that cannot be signalled (another user's:
-# EPERM, xreview #15 r2 #4) keeps it, as does any other doubt; no age is trusted. The owner line is "pid boot pidns":
+# EPERM, xreview #15 r2 #4) keeps it, as does any other doubt; no age is trusted. The owner line is "cc-owner-1 pid boot pidns"; only that exact tagged shape is ever probed (xreview #15 r8 #1: an untagged
+# three-field line could be read as either layout):
 # a pid means something only in the boot of the kernel and the pid namespace that wrote it. A hostname proves neither
 # (two machines can share one over NFS, and the initial pid namespace has the same inode everywhere: xreview #15 r6 #1,
 # r7 #1), so the kernel's boot_id stands for the machine. A sandbox from another machine, boot or container sharing this
@@ -888,14 +889,14 @@ _cc_boot() {
   [[ "$b" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] && echo "$b" || echo "?"
 }
 _dry_sweep() {
-  local d pid boot ns rest err me_ns me_boot
+  local d tag pid boot ns rest err me_ns me_boot
   me_ns=$(_cc_pidns); me_boot=$(_cc_boot)
   [[ "$me_boot" != "?" && "$me_ns" != "?" ]] || return 0   # this run's own identity unknown: sweep nothing
   for d in "$CONFIG_DIR"/.dry-run.??????; do
     [[ -d "$d" && ! -L "$d" && -O "$d" && -f "$d/owner" && ! -L "$d/owner" && -O "$d/owner" ]] || continue
-    pid=""; boot=""; ns=""; rest=""
-    read -r pid boot ns rest < <(head -c 256 -- "$d/owner" 2>/dev/null) || :
-    [[ "$pid" =~ ^[1-9][0-9]{0,9}$ && -z "$rest" ]] || continue
+    tag=""; pid=""; boot=""; ns=""; rest=""
+    read -r tag pid boot ns rest < <(head -c 256 -- "$d/owner" 2>/dev/null) || :
+    [[ "$tag" == cc-owner-1 && "$pid" =~ ^[1-9][0-9]{0,9}$ && -z "$rest" ]] || continue
     [[ "$boot" == "$me_boot" && "$ns" == "$me_ns" ]] || continue
     err=$(LC_ALL=C kill -0 "$pid" 2>&1)   # empty when it runs; EPERM's text when it is another user's
     [[ "$err" == *"No such process"* ]] || continue

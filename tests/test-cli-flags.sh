@@ -136,14 +136,17 @@ fresh_home; C="$H/.config/claude-code"
 sleep 0 & dead=$!; wait "$dead"
 boot=$(cat /proc/sys/kernel/random/boot_id); ns=$(readlink /proc/self/ns/pid)
 me="$boot $ns"   # the identity cc writes: the kernel's boot id and the pid namespace
+T=cc-owner-1      # the owner line's format tag
 mkdir -p "$C/.dry-run.dead01" "$C/.dry-run.live01" "$C/.dry-run.noown1" "$C/.dry-run.archive" "$C/.dry-run.badpid" "$C/.dry-run.pid001" \
   "$C/.dry-run.ohost1" "$C/.dry-run.ons001" "$C/.dry-run.oldfmt" "$C/.dry-run.hstfmt"
-echo "1 $me" > "$C/.dry-run.pid001/owner"
-echo "$dead $me" > "$C/.dry-run.dead01/owner"; echo "$$ $me" > "$C/.dry-run.live01/owner"; echo "$dead $me" > "$C/.dry-run.archive/owner"
+echo "$T 1 $me" > "$C/.dry-run.pid001/owner"
+echo "$T $dead $me" > "$C/.dry-run.dead01/owner"; echo "$T $$ $me" > "$C/.dry-run.live01/owner"; echo "$T $dead $me" > "$C/.dry-run.archive/owner"
 echo 'x; rm -rf ~' > "$C/.dry-run.badpid/owner"
-echo "$dead 00000000-0000-4000-8000-000000000000 $ns" > "$C/.dry-run.ohost1/owner"   # another machine, same namespace inode
-echo "$dead $boot pid:[1]" > "$C/.dry-run.ons001/owner"
+echo "$T $dead 00000000-0000-4000-8000-000000000000 $ns" > "$C/.dry-run.ohost1/owner"   # another machine, same namespace inode
+echo "$T $dead $boot pid:[1]" > "$C/.dry-run.ons001/owner"
 echo "$dead $HOSTNAME $ns" > "$C/.dry-run.hstfmt/owner"   # a hostname proves no machine (xreview #15 r7 #1)
+mkdir -p "$C/.dry-run.untag1"; echo "$dead $me" > "$C/.dry-run.untag1/owner"   # untagged, even naming this very boot (r8 #1)
+mkdir -p "$C/.dry-run.othtag"; echo "cc-owner-2 $dead $me" > "$C/.dry-run.othtag/owner"   # a format this cc does not know
 echo "$dead" > "$C/.dry-run.oldfmt/owner"
 touch -d '2 days ago' "$C"/.dry-run.*
 run --dry-run sonnet
@@ -155,6 +158,8 @@ check "an owner file that is not a pid is kept" '[ -d "$C/.dry-run.badpid" ]'
 check "a pid that runs as another user (pid 1) is kept (xreview #15 r2 #4)" '[ -d "$C/.dry-run.pid001" ]'
 check "another boot's sandbox, same pid namespace inode, is kept (xreview #15 r7 #1)" '[ -d "$C/.dry-run.ohost1" ]'
 check "an owner naming a hostname, not a boot id, is kept (xreview #15 r7 #1)" '[ -d "$C/.dry-run.hstfmt" ]'
+check "an untagged owner is kept even when its fields match this run (xreview #15 r8 #1)" '[ -d "$C/.dry-run.untag1" ]'
+check "an owner with another format tag is kept" '[ -d "$C/.dry-run.othtag" ]'
 check "another pid namespace's sandbox is kept (xreview #15 r6 #1)" '[ -d "$C/.dry-run.ons001" ]'
 check "an owner with no host or namespace is kept" '[ -d "$C/.dry-run.oldfmt" ]'
 fresh_home; cat > "$H/bin/python3" <<'STUB'
@@ -164,7 +169,7 @@ fresh_home; cat > "$H/bin/python3" <<'STUB'
 exec /usr/bin/python3 "$@"
 STUB
 chmod +x "$H/bin/python3"; run --dry-run sonnet
-check "a dry run's own owner line is: pid boot pidns" '[ $RC -eq 0 ] && grep -Eq "^[1-9][0-9]* " "$H/owner-seen" && [ "$(cut -d" " -f2- "$H/owner-seen")" = "$me" ]'
+check "a dry run's own owner line is: cc-owner-1 pid boot pidns" '[ $RC -eq 0 ] && grep -Eq "^cc-owner-1 [1-9][0-9]* " "$H/owner-seen" && [ "$(cut -d" " -f3- "$H/owner-seen")" = "$me" ]'
 
 echo "no config entry can collide with the settings copy (xreview #15 r1 #1)"
 fresh_home; C="$H/.config/claude-code"
