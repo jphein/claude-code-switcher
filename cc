@@ -848,11 +848,21 @@ print(json.dumps({"ok": True, "dry_run": False, "command": e["CC_J_CMD"], "provi
 # #1). In cfg/, the files cc writes are copied in and everything else is a symlink, read-only for cc. With no config
 # dir there is nothing to protect and the real dir is not made: the sandbox goes to the runtime dir. It is removed on
 # any exit; one a SIGKILLed run left is swept by the next dry run (_dry_sweep).
+# _cc_could_mkdir DIR: would `mkdir -p DIR` succeed? Decided without writing: the nearest path that exists, walking up,
+# must be a directory this user can write and enter (a regular file or dangling link in the way fails it).
+_cc_could_mkdir() {
+  local p="$1"
+  while [[ ! -e "$p" && ! -L "$p" ]]; do p=$(dirname -- "$p"); done
+  [[ -d "$p" && -w "$p" && -x "$p" ]]
+}
 _dry_setup() {
   _cc_real_cfg=$CONFIG_DIR; _cc_real_settings=$SETTINGS
   if [[ -d "$CONFIG_DIR" ]]; then
     _dry_sweep
     _cc_sbx=$(mktemp -d "$CONFIG_DIR/.dry-run.XXXXXX") || { echo "cc: cannot make a dry-run sandbox in $CONFIG_DIR" >&2; exit 1; }
+  elif ! _cc_could_mkdir "$CONFIG_DIR"; then
+    # the real switch would stop at its mkdir, so the plan must not say it would work (xreview #15 r10 #2)
+    echo "cc --dry-run: this switch would fail: cannot make ${CONFIG_DIR}; nothing was written" >&2; exit 1
   else
     _cc_sbx=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/cc-dry-run.XXXXXX") || { echo "cc: cannot make a dry-run sandbox" >&2; exit 1; }
   fi

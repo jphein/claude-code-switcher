@@ -223,6 +223,16 @@ echo "a config dir that cannot be made stops a switch before anything (xreview #
 fresh_home; rm -rf "$H/.config"; touch "$H/.config"   # a regular file where the dir's parent should be
 run direct --json
 check "exit 1, nothing on stdout, says so" '[ $RC -eq 1 ] && [ ! -s "$H/out" ] && grep -q "cannot make" "$H/err"'
+run direct --dry-run --json
+check "the dry run says the same: exit 1, no plan (xreview #15 r10 #2)" '[ $RC -eq 1 ] && [ ! -s "$H/out" ] && grep -q "would fail: cannot make" "$H/err" && [ -f "$H/.config" ]'
+fresh_home; rm -rf "$H/.config"; mkdir "$H/.config"; chmod 500 "$H/.config"
+if [ "$(id -u)" -ne 0 ]; then
+  run direct --dry-run --json
+  check "an unwritable parent: the dry run fails too" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+fi
+chmod 700 "$H/.config"; rmdir "$H/.config"
+run direct --dry-run --json
+check "a fresh HOME (no .config at all): the dry run still plans, writes nothing" '[ $RC -eq 0 ] && valid_json && [ ! -e "$H/.config" ]'
 run status --json
 check "status still answers: exit 0, JSON" '[ $RC -eq 0 ] && valid_json'
 
