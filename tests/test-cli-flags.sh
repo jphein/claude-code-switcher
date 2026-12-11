@@ -353,6 +353,15 @@ fresh_home; printf 'export OLLAMA_URL="https://gpu.example.net/PATHSECRET_012345
 run ollama --json
 check "a secret path prefix is never printed (xreview #15 r12 #2)" '[ $RC -eq 0 ] && ! grep -q PATHSECRET "$H/out" "$H/err" && grep -q "URL: https://gpu.example.net/\.\.\.$" "$H/err"'
 check "env.sh still gets the whole path" 'grep -q "ANTHROPIC_BASE_URL=https://gpu.example.net/PATHSECRET_0123456789/ollama" "$H/.config/claude-code/env.sh"'
+fresh_home; printf 'export OLLAMA_URL="https://gpu.example.net/proxy@PATHSECRET_0123456789/ollama"\n' > "$H/.config/claude-code/ollama.env"
+run ollama --json
+check "an @ in the path: nothing of it shown, the URL hidden (xreview #15 r13 #1)" '[ $RC -eq 0 ] && ! grep -q PATHSECRET "$H/out" "$H/err" && grep -q "URL: https://(hidden)$" "$H/err"'
+fresh_home; printf 'export OLLAMA_URL="u:PWSECRET_x/y"\n' > "$H/.config/claude-code/ollama.env"
+run ollama --json
+check "a host that is not a plain name: hidden" '[ $RC -eq 0 ] && ! grep -q PWSECRET "$H/out" "$H/err" && grep -q "URL: (hidden)$" "$H/err"'
+fresh_home; printf 'export OLLAMA_URL="http://[fd00::7]:11434/v1"\n' > "$H/.config/claude-code/ollama.env"
+run ollama --json
+check "an IPv6 host is still shown" '[ $RC -eq 0 ] && grep -q "URL: http://\[fd00::7\]:11434/\.\.\.$" "$H/err"'
 fresh_home; printf 'export OLLAMA_URL="http://gpu0:11434?token=QSECRET_z"\n' > "$H/.config/claude-code/ollama.env"
 run ollama --json
 check "a query with no path is never printed" '[ $RC -eq 0 ] && ! grep -q QSECRET "$H/out" "$H/err" && grep -q "URL: http://gpu0:11434$" "$H/err"'

@@ -108,17 +108,21 @@ _ollama_var() {
 
 # _url_shown URL: the URL as it may be printed: its scheme and host only. user:password@, the path (a proxy's secret
 # prefix: xreview #15 r12 #2), the query and the fragment can each carry a credential (r3 #5), so none is shown; a
-# path is marked "/...". env.sh still gets the whole URL.
+# path is marked "/...", and a URL whose host cannot be told apart safely is shown as "(hidden)". env.sh gets it whole.
 _url_shown() {
   local u="${1%%[?#]*}" pre=""
   # Only a LEADING scheme:// or bare // is kept (xreview #15 r4 #1, r5 #1): a // later in the path is not a prefix, so
   # a scheme-less u:pw@host/a//b is hidden too.
   if [[ $u =~ ^([A-Za-z][A-Za-z0-9+.-]*:)?// ]]; then pre="${BASH_REMATCH[0]}"; u="${u#"$pre"}"; fi
-  # Any @ left hides everything before the LAST one: a stray @ in a path is over-hidden, never a password shown.
-  [[ $u == *@* ]] && u="***@${u##*@}"
-  local host="${u%%/*}"
-  [[ $u == */* ]] && host="$host/..."
-  printf '%s%s\n' "$pre" "$host"
+  # The authority is split from the path FIRST (xreview #15 r13 #1: an @ in a path made the last-@ rule promote the
+  # path into the shown host). An @ in the path makes the split ambiguous (a password with a raw /), so the whole URL
+  # is hidden; so is any host that is not a plain name, IPv4 or [IPv6], with an optional port. In doubt, nothing shown.
+  local auth="${u%%/*}" path ui="" re='^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?$'
+  path="${u#"$auth"}"
+  if [[ $path == *@* ]]; then printf '%s(hidden)\n' "$pre"; return; fi
+  if [[ $auth == *@* ]]; then ui="***@"; auth="${auth##*@}"; fi
+  [[ $auth =~ $re ]] || { printf '%s(hidden)\n' "$pre"; return; }
+  printf '%s%s%s%s\n' "$pre" "$ui" "$auth" "${path:+/...}"
 }
 
 _ollama_default_model()  { _ollama_var OLLAMA_MODEL "qwen3-coder"; }
