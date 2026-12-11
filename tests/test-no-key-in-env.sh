@@ -214,10 +214,17 @@ rm -rf "$LAST_HOME"
 # stderr must say the cache still holds its old content, never that it was removed.
 mkdir -p "$CAD/failall"; cp "$CAD/failmk/mktemp" "$CAD/failall/mktemp"
 printf '#!/bin/sh\ncase "$*" in *teamclaude.env*) exit 1 ;; esac\nexec /bin/rm "$@"\n' > "$CAD/failall/rm"; chmod +x "$CAD/failall/rm"
-CACHE_MODE=444 CC_PATH="$CAD/failall:/usr/bin:/bin" run_case "mitm (cached), the cache can be neither replaced, removed nor emptied" --mitm "" cached "export NO_PROXY='*,.jphe.in'"
-grep -q 'still holds its old content' "$(last_env)" && ok "env.sh says the cache still holds its old content" || bad "env.sh says the cache still holds its old content ($(grep WARNING "$(last_env)"))"
-grep -q 'was removed' "$(last_env)" && bad "env.sh does not claim a removal that did not happen" || ok "env.sh does not claim a removal that did not happen"
-grep -q 'still holds its old content' "$LAST_HOME/.out" && ok "stderr says so too" || bad "stderr says so too"
+# A 0444 file only stops truncation for an unprivileged user (root writes it anyway), so as root this case is skipped
+# and says so, rather than failing a correct cc (xreview 13 r4).
+if [ "$(id -u)" = 0 ]; then
+  echo "  SKIP  the uncleanable-cache case needs an unprivileged user (running as root)"
+else
+  CACHE_MODE=444 CC_PATH="$CAD/failall:/usr/bin:/bin" run_case "mitm (cached), the cache can be neither replaced, removed nor emptied" --mitm "" cached "export NO_PROXY='*,.jphe.in'"
+  grep -q 'still holds its old content' "$(last_env)" && ok "env.sh says the cache still holds its old content" || bad "env.sh says the cache still holds its old content ($(grep WARNING "$(last_env)"))"
+  grep -q 'was removed' "$(last_env)" && bad "env.sh does not claim a removal that did not happen" || ok "env.sh does not claim a removal that did not happen"
+  grep -q 'still holds its old content' "$LAST_HOME/.out" && ok "stderr says so too" || bad "stderr says so too"
+  grep -q 'was removed' "$LAST_HOME/.out" && bad "stderr does not claim a removal that did not happen" || ok "stderr does not claim a removal that did not happen"
+fi
 rm -rf "$LAST_HOME"
 run_case "mitm, hostile cached env" --mitm "" cached "$HOSTILE"; rm -rf "$LAST_HOME"
 run_case "reverse, hostile cached env" "" "" cached "$HOSTILE"; rm -rf "$LAST_HOME"
