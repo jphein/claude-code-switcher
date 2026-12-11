@@ -10,7 +10,11 @@ pass=0; fail=0
 ok()  { echo "  PASS  $1"; pass=$((pass + 1)); }
 bad() { echo "  FAIL  $1"; fail=$((fail + 1)); }
 KEY=tck_FAKEKEY_d3d3cc19
-CA_OK=/home/u/.config/teamclaude-ca.pem
+# CA fixtures: a CA path is kept only when it names an existing PEM certificate file.
+CAD=$(mktemp -d "${TMPDIR:-/var/tmp}/cc-nokey-ca.XXXXXX"); trap 'rm -rf "$CAD"' EXIT
+CA_OK=$CAD/ca.pem; BUNDLE=$CAD/bundle.pem
+printf -- '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n' | tee "$CA_OK" > "$BUNDLE"
+printf 'not a certificate\n' > "$CAD/$KEY"
 
 MITM_OUT="export HTTPS_PROXY=http://127.0.0.1:3456
 export HTTP_PROXY=http://127.0.0.1:3456
@@ -40,11 +44,14 @@ run_case() {
   mkdir -p "$h/.config/claude-code" "$h/.claude" "$h/bin"
   echo '{"model":"x"}' > "$h/.claude/settings.json"
   if [ "$how" = cli ]; then
+    # a stale cache from an older cc, world-readable: the run must leave it 0600 and clean
+    printf 'export HTTPS_PROXY=http://%s@remote.example:3443\n' "$KEY" > "$h/.config/claude-code/teamclaude.env"
+    chmod 644 "$h/.config/claude-code/teamclaude.env"
     printf '%s\n' "$out_body" > "$h/cli.out"; printf '%s\n' "$err_body" > "$h/cli.err"
     printf '#!/bin/sh\ncat "%s"\ncat "%s" >&2\nexit %s\n' "$h/cli.out" "$h/cli.err" "$cli_rc" > "$h/bin/teamclaude"
     chmod +x "$h/bin/teamclaude"
   else
-    printf '%s\n' "$out_body" > "$h/.config/claude-code/teamclaude.env"
+    printf '%s\n' "$out_body" > "$h/.config/claude-code/teamclaude.env"; chmod 644 "$h/.config/claude-code/teamclaude.env"
   fi
   [ -n "$remote" ] && printf '%s\n' "$remote" > "$h/.config/claude-code/teamclaude-remote.env"
   local out; out=$(HOME=$h PATH="$h/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 bash "$here/cc" teamclaude $flag 2>&1)
@@ -66,9 +73,11 @@ run_case() {
   fi
   if [ -n "$(env -i HOME="$h" PATH=/usr/bin:/bin bash -c '. "$1" 2>&1 >/dev/null' _ "$env")" ]; then
     bad "$label: env.sh sources without errors"; else ok "$label: env.sh sources without errors"; fi
-  if [ "$how" = cli ] && [ -f "$h/.config/claude-code/teamclaude.env" ]; then
+  if [ "$how" = cli ] && [ "$cli_rc" = 0 ]; then
     if grep -qF "$KEY" "$h/.config/claude-code/teamclaude.env"; then bad "$label: cached teamclaude.env has no key"
     else ok "$label: cached teamclaude.env has no key"; fi
+  fi
+  if [ -f "$h/.config/claude-code/teamclaude.env" ]; then
     [ "$(stat -c %a "$h/.config/claude-code/teamclaude.env")" = 600 ] && ok "$label: cached teamclaude.env is 0600" \
       || bad "$label: cached teamclaude.env is 0600 ($(stat -c %a "$h/.config/claude-code/teamclaude.env"))"
   fi
@@ -80,11 +89,11 @@ last_ca()  { cut -d'|' -f7 "$LAST_HOME/.got"; }
 R1="TC_REMOTE=10.0.6.107:3443
 TC_KEY=$KEY
 TC_SCHEME=https
-TC_CA=/home/u/.config/teamclaude-ca-bundle.pem"
+TC_CA=$BUNDLE"
 
 run_case "mitm, cli, remote.env present" --mitm "$R1" cli "$MITM_OUT"
 grep -q 'teamclaude-remote.env' "$(last_env)" && ok "remote.env present: env.sh says it is ignored" || bad "remote.env present: env.sh says it is ignored"
-[ "$(last_ca)" = /home/u/.config/teamclaude-ca-bundle.pem ] && ok "TC_CA still names the CA bundle (a path, not a secret)" || bad "TC_CA still names the CA bundle (got $(last_ca))"
+[ "$(last_ca)" = "$BUNDLE" ] && ok "TC_CA still names the CA bundle (a path, not a secret)" || bad "TC_CA still names the CA bundle (got $(last_ca))"
 rm -rf "$LAST_HOME"
 run_case "mitm, cli, no remote.env" --mitm "" cli "$MITM_OUT"
 grep -q 'teamclaude-remote.env' "$(last_env)" && bad "no remote.env: no notice" || ok "no remote.env: no notice"
@@ -109,6 +118,28 @@ export API_TIMEOUT_MS=1;echo $KEY"
 grep -q 'API_TIMEOUT_MS' "$(last_env)" && bad "hostile timeout: dropped" || ok "hostile timeout: dropped"
 rm -rf "$LAST_HOME"
 run_case "reverse, hostile cli output" "" "$R1" cli "$HOSTILE"; rm -rf "$LAST_HOME"
+
+# r2: a key inside a value the allowlist reads, '*' in NO_PROXY, a key-named CA path, a hostile model comment
+run_case "mitm, key inside NO_PROXY and the CA path" --mitm "" cli "export NO_PROXY='$KEY,*,10.0.0.0/8,.ts.net,fd7a::1'
+export NODE_EXTRA_CA_CERTS='$CAD/$KEY'"
+grep -qx "export NO_PROXY='localhost,127.0.0.1,::1,10.0.0.0/8,.ts.net,fd7a::1'" "$(last_env)" \
+  && ok "NO_PROXY: hosts, CIDRs and dotted names kept; '*' and a dotless token dropped" || bad "NO_PROXY policy ($(grep NO_PROXY= "$(last_env)"))"
+[ -z "$(last_ca)" ] && ok "a CA path that is not a PEM certificate is dropped" || bad "a non-certificate CA path is dropped (got $(last_ca))"
+rm -rf "$LAST_HOME"
+R3="TC_CA=$CAD/$KEY"
+run_case "mitm, remote.env TC_CA names a non-certificate" --mitm "$R3" cached "$MITM_OUT"
+[ "$(last_ca)" = "$CA_OK" ] && ok "TC_CA that is not a certificate: dropped" || bad "TC_CA not a certificate: dropped (got $(last_ca))"
+rm -rf "$LAST_HOME"
+INJ="# TEAMCLAUDE_MODEL=$KEY'+open('PWNED','w').write('x')+'"
+run_case "reverse, hostile TEAMCLAUDE_MODEL comment in the cache" "" "" cached "$REV_OUT
+$INJ"
+[ -e "$LAST_HOME/PWNED" ] || [ -e PWNED ] && bad "model comment: no code runs" || ok "model comment: no code runs"
+grep -qF "$KEY" "$LAST_HOME/.claude/settings.json" && bad "model comment: not written to settings.json" || ok "model comment: not written to settings.json"
+rm -rf "$LAST_HOME"; rm -f PWNED
+run_case "reverse, valid TEAMCLAUDE_MODEL comment (positive control)" "" "" cached "$REV_OUT
+# TEAMCLAUDE_MODEL=claude-opus-5-5"
+grep -q '"model": "claude-opus-5-5"' "$LAST_HOME/.claude/settings.json" && ok "a valid model id is applied" || bad "a valid model id is applied ($(cat "$LAST_HOME/.claude/settings.json"))"
+rm -rf "$LAST_HOME"
 run_case "mitm, hostile cached env" --mitm "" cached "$HOSTILE"; rm -rf "$LAST_HOME"
 run_case "reverse, hostile cached env" "" "" cached "$HOSTILE"; rm -rf "$LAST_HOME"
 run_case "mitm, key on the CLI's stderr" --mitm "" cli "$MITM_OUT" "teamclaude env: cannot reach http://$KEY@remote.example:3443"; rm -rf "$LAST_HOME"

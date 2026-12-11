@@ -81,12 +81,14 @@ _current_model() {
 _set_model() {
   local model="$1"
   if [[ -f "$SETTINGS" ]]; then
-    python3 - <<PYEOF
-import json
-with open('${SETTINGS}') as f: s = json.load(f)
-s['model'] = '${model}'
-with open('${SETTINGS}', 'w') as f: json.dump(s, f, indent=4)
-PYEOF
+    # The path and the model reach Python as data (environment), never spliced into its source (xreview PR 11 r2).
+    CC_SETTINGS="$SETTINGS" CC_MODEL="$model" python3 -c '
+import json, os
+p = os.environ["CC_SETTINGS"]
+with open(p) as f: s = json.load(f)
+s["model"] = os.environ["CC_MODEL"]
+with open(p, "w") as f: json.dump(s, f, indent=4)
+'
     echo "  ✓ model → ${model}"
   else
     echo "  ⚠ ${SETTINGS} not found — set model manually with /model in Claude Code"
@@ -161,8 +163,15 @@ _write_env() {
           tc_clean=$(printf '%s\n' "$tc_raw" | _tc_env_lines "$tc_mitm")
           [[ $tc_rc -ne 0 ]] && echo "# WARNING: teamclaude env exited ${tc_rc}; this is the fixed loopback form"
           printf '%s\n' "$tc_clean"
-          [[ $tc_rc -eq 0 ]] && ( umask 077; printf '%s\n' "$tc_clean" > "$tc_env" )
+          if [[ $tc_rc -eq 0 ]]; then   # a private temp file, then rename: an existing 0644 cache is replaced, not reused
+            local tc_tmp; tc_tmp=$(mktemp "${tc_env}.XXXXXX") \
+              && printf '%s\n' "$tc_clean" > "$tc_tmp" && chmod 600 "$tc_tmp" && mv -f "$tc_tmp" "$tc_env" \
+              || rm -f "${tc_tmp:-}"
+          else
+            [[ -f "$tc_env" ]] && chmod 600 "$tc_env" 2>/dev/null   # kept for the next run, but never world-readable
+          fi
         elif [[ -f "$tc_env" ]]; then
+          chmod 600 "$tc_env" 2>/dev/null
           _tc_env_lines "$tc_mitm" < "$tc_env"
         else
           echo "# WARNING: teamclaude CLI not found and ${tc_env} missing"
@@ -198,16 +207,36 @@ _write_env() {
 # only three values are read, each kept only when it matches a strict alphabet: the CA path, NO_PROXY and
 # API_TIMEOUT_MS. Any other line (a key export, a remote host, userinfo, an account pin) is dropped.
 TC_LOOPBACK_PORT=3456
+# A CA path is kept only when it names an existing file that starts as a PEM certificate: a key cannot pass as one by
+# its shape alone (xreview PR 11 r2).
+_tc_is_ca_file() {
+  [[ "$1" =~ ^/[A-Za-z0-9._/-]+$ && -f "$1" ]] && [[ "$(head -c 27 "$1" 2>/dev/null)" == "-----BEGIN CERTIFICATE-----" ]]
+}
+# NO_PROXY from policy: the loopback names always, plus each entry that is an IPv4 address or CIDR, an IPv6 literal, or
+# a dotted DNS name. '*' (which would bypass the forwarder) and anything else (a key has no dot) are dropped (r2).
+_tc_no_proxy() {
+  local out="localhost,127.0.0.1,::1" e parts=()
+  IFS=',' read -r -a parts <<<"$1"   # read, not an unquoted expansion: a '*' entry must not glob
+  for e in "${parts[@]}"; do
+    case ",$out," in *",$e,"*) continue ;; esac
+    if [[ "$e" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ \
+       || "$e" =~ ^\.?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ \
+       || "$e" =~ ^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$ ]]; then
+      out="$out,$e"
+    fi
+  done
+  printf '%s' "$out"
+}
 _tc_env_lines() {
   local mitm="$1" line v ca="" noproxy="" timeout=""
   while IFS= read -r line; do
     case "$line" in
       "export NODE_EXTRA_CA_CERTS="*)
         v=${line#export NODE_EXTRA_CA_CERTS=}; v=${v#\'}; v=${v%\'}
-        [[ "$v" =~ ^/[A-Za-z0-9._/-]+$ ]] && ca=$v ;;
+        _tc_is_ca_file "$v" && ca=$v ;;
       "export NO_PROXY="*)
         v=${line#export NO_PROXY=}; v=${v#\'}; v=${v%\'}
-        [[ "$v" =~ ^[A-Za-z0-9.,:*/_-]+$ ]] && noproxy=$v ;;
+        noproxy=$(_tc_no_proxy "$v") ;;
       "export API_TIMEOUT_MS="*)
         v=${line#export API_TIMEOUT_MS=}
         [[ "$v" =~ ^[0-9]{1,9}$ ]] && timeout=$v ;;
@@ -218,7 +247,7 @@ _tc_env_lines() {
     local tc_ca
     tc_ca=$(sed -n 's/^TC_CA=//p' "$f" | tail -1 | tr -d "\"'")
     echo "# ${f} is ignored: the local forwarder on 127.0.0.1:${TC_LOOPBACK_PORT} holds the key (no key in env.sh)"
-    [[ "$tc_ca" =~ ^/[A-Za-z0-9._/-]+$ ]] && ca=$tc_ca
+    _tc_is_ca_file "$tc_ca" && ca=$tc_ca
   fi
   if [[ -n "$mitm" ]]; then
     local url="http://127.0.0.1:${TC_LOOPBACK_PORT}"
@@ -226,8 +255,9 @@ _tc_env_lines() {
     echo "export HTTP_PROXY=${url}"
     echo "export https_proxy=${url}"
     echo "export http_proxy=${url}"
-    echo "export NO_PROXY='${noproxy:-localhost,127.0.0.1,::1}'"
-    echo "export no_proxy='${noproxy:-localhost,127.0.0.1,::1}'"
+    noproxy=${noproxy:-$(_tc_no_proxy "")}
+    echo "export NO_PROXY='${noproxy}'"
+    echo "export no_proxy='${noproxy}'"
     [[ -n "$ca" ]] && echo "export NODE_EXTRA_CA_CERTS='${ca}'"
     echo "unset ANTHROPIC_BASE_URL"
   else
@@ -661,7 +691,8 @@ case "$CMD" in
     echo "teamclaude" > "$ACTIVE_FILE"
     _write_env "$provider"
     tc_model=$(sed -n "s/^#\s*TEAMCLAUDE_MODEL=//p" "${CONFIG_DIR}/teamclaude.env" 2>/dev/null | tail -1)
-    [[ -n "$tc_model" ]] && _set_model "$tc_model"
+    # a model id, nothing else: the cache is text a key could sit in (xreview PR 11 r2)
+    [[ "$tc_model" =~ ^claude-[a-z0-9.-]{1,60}(\[1m\])?$ ]] && _set_model "$tc_model"
     echo ""
     echo "  → Switched to teamclaude (${mode_label} :3456)"
     if [[ "${CC_AUTO_SOURCE:-}" != "1" ]]; then
