@@ -341,14 +341,21 @@ echo "a credential in the ollama URL is never printed (xreview #15 r3 #5)"
 fresh_home; printf 'export OLLAMA_URL="http://u:PWSECRET_x@gpu0:11434/v1?token=QSECRET_y"\n' > "$H/.config/claude-code/ollama.env"
 run ollama --json
 check "--json: neither secret on stdout or stderr" '[ $RC -eq 0 ] && ! grep -q "PWSECRET\|QSECRET" "$H/out" "$H/err"'
-check "--json: the host is still shown" 'grep -q "URL: http://\*\*\*@gpu0:11434/v1$" "$H/err"'
+check "--json: the host is still shown" 'grep -q "URL: http://\*\*\*@gpu0:11434/\.\.\.$" "$H/err"'
 run ollama
 check "human run: neither secret printed" '[ $RC -eq 0 ] && ! grep -q "PWSECRET\|QSECRET" "$H/out" "$H/err"'
 check "env.sh still gets the whole URL" 'grep -q "ANTHROPIC_BASE_URL=http://u:PWSECRET_x@gpu0:11434/v1?token=QSECRET_y" "$H/.config/claude-code/env.sh"'
 fresh_home; printf 'export OLLAMA_URL="//u:PWSECRET_x@gpu0:11434/v1"\n' > "$H/.config/claude-code/ollama.env"
 run ollama --json
 check "a //host URL with userinfo: no secret printed (xreview #15 r4 #1)" '[ $RC -eq 0 ] && ! grep -q PWSECRET "$H/out" "$H/err"'
-check "a //host URL is shown as //***@host" 'grep -q "URL: //\*\*\*@gpu0:11434/v1$" "$H/err"'
+check "a //host URL is shown as //***@host" 'grep -q "URL: //\*\*\*@gpu0:11434/\.\.\.$" "$H/err"'
+fresh_home; printf 'export OLLAMA_URL="https://gpu.example.net/PATHSECRET_0123456789/ollama"\n' > "$H/.config/claude-code/ollama.env"
+run ollama --json
+check "a secret path prefix is never printed (xreview #15 r12 #2)" '[ $RC -eq 0 ] && ! grep -q PATHSECRET "$H/out" "$H/err" && grep -q "URL: https://gpu.example.net/\.\.\.$" "$H/err"'
+check "env.sh still gets the whole path" 'grep -q "ANTHROPIC_BASE_URL=https://gpu.example.net/PATHSECRET_0123456789/ollama" "$H/.config/claude-code/env.sh"'
+fresh_home; printf 'export OLLAMA_URL="http://gpu0:11434?token=QSECRET_z"\n' > "$H/.config/claude-code/ollama.env"
+run ollama --json
+check "a query with no path is never printed" '[ $RC -eq 0 ] && ! grep -q QSECRET "$H/out" "$H/err" && grep -q "URL: http://gpu0:11434$" "$H/err"'
 fresh_home; printf 'export OLLAMA_URL="u:PWSECRET_x@gpu0:11434/v1//extra"\n' > "$H/.config/claude-code/ollama.env"
 run ollama --json
 check "a scheme-less URL with a // in its path: no secret printed (xreview #15 r5 #1)" '[ $RC -eq 0 ] && ! grep -q PWSECRET "$H/out" "$H/err"'

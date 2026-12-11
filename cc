@@ -106,8 +106,9 @@ _ollama_var() {
   echo "$default"
 }
 
-# _url_shown URL: the URL as it may be printed, without user:password@ or the query and fragment, which can carry a
-# credential (xreview #15 r3 #5). env.sh still gets the whole URL.
+# _url_shown URL: the URL as it may be printed: its scheme and host only. user:password@, the path (a proxy's secret
+# prefix: xreview #15 r12 #2), the query and the fragment can each carry a credential (r3 #5), so none is shown; a
+# path is marked "/...". env.sh still gets the whole URL.
 _url_shown() {
   local u="${1%%[?#]*}" pre=""
   # Only a LEADING scheme:// or bare // is kept (xreview #15 r4 #1, r5 #1): a // later in the path is not a prefix, so
@@ -115,7 +116,9 @@ _url_shown() {
   if [[ $u =~ ^([A-Za-z][A-Za-z0-9+.-]*:)?// ]]; then pre="${BASH_REMATCH[0]}"; u="${u#"$pre"}"; fi
   # Any @ left hides everything before the LAST one: a stray @ in a path is over-hidden, never a password shown.
   [[ $u == *@* ]] && u="***@${u##*@}"
-  printf '%s%s\n' "$pre" "$u"
+  local host="${u%%/*}"
+  [[ $u == */* ]] && host="$host/..."
+  printf '%s%s\n' "$pre" "$host"
 }
 
 _ollama_default_model()  { _ollama_var OLLAMA_MODEL "qwen3-coder"; }
