@@ -849,11 +849,17 @@ print(json.dumps({"ok": True, "dry_run": False, "command": e["CC_J_CMD"], "provi
 # dir there is nothing to protect and the real dir is not made: the sandbox goes to the runtime dir. It is removed on
 # any exit; one a SIGKILLed run left is swept by the next dry run (_dry_sweep).
 # _cc_could_mkdir DIR: would `mkdir -p DIR` succeed? Decided without writing: the nearest path that exists, walking up,
-# must be a directory this user can write and enter (a regular file or dangling link in the way fails it).
+# must be a directory this user can write and enter (a regular file or dangling link in the way fails it), and every
+# missing component must fit the filesystem's NAME_MAX and the whole path its PATH_MAX, counted in bytes (xreview #15
+# r11 #1). A limit that cannot be read counts as a failure: in doubt, the plan says the switch would fail.
 _cc_could_mkdir() {
-  local p="$1"
-  while [[ ! -e "$p" && ! -L "$p" ]]; do p=$(dirname -- "$p"); done
-  [[ -d "$p" && -w "$p" && -x "$p" ]]
+  local p="$1" missing=() c name_max path_max
+  while [[ ! -e "$p" && ! -L "$p" ]]; do missing+=("$(basename -- "$p")"); p=$(dirname -- "$p"); done
+  [[ -d "$p" && -w "$p" && -x "$p" ]] || return 1
+  name_max=$(getconf NAME_MAX "$p" 2>/dev/null); path_max=$(getconf PATH_MAX "$p" 2>/dev/null)
+  [[ "$name_max" =~ ^[0-9]+$ && "$path_max" =~ ^[0-9]+$ ]] || return 1
+  for c in "${missing[@]}"; do (( $(printf '%s' "$c" | wc -c) <= name_max )) || return 1; done
+  (( $(printf '%s' "$1" | wc -c) < path_max ))
 }
 _dry_setup() {
   _cc_real_cfg=$CONFIG_DIR; _cc_real_settings=$SETTINGS

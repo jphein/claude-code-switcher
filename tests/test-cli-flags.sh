@@ -233,6 +233,21 @@ fi
 chmod 700 "$H/.config"; rmdir "$H/.config"
 run direct --dry-run --json
 check "a fresh HOME (no .config at all): the dry run still plans, writes nothing" '[ $RC -eq 0 ] && valid_json && [ ! -e "$H/.config" ]'
+# a HOME whose missing component is longer than NAME_MAX: the real switch cannot make the dir, so neither can the plan
+long=$(printf '%0256d' 0); HL="$H/$long"
+HOME="$HL" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 bash "$CC" direct --json > "$H/out" 2> "$H/err"; RC=$?
+check "an over-long HOME component: the real switch exits 1 (control)" '[ $RC -eq 1 ]'
+HOME="$HL" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 bash "$CC" direct --dry-run --json > "$H/out" 2> "$H/err"; RC=$?
+check "an over-long HOME component: the dry run exits 1, no plan (xreview #15 r11 #1)" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+# a HOME longer than PATH_MAX made of short components
+seg=$(printf '%0200d' 0); HP="$H"; for i in $(seq 25); do HP="$HP/$seg"; done
+HOME="$HP" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 bash "$CC" direct --dry-run --json > "$H/out" 2> "$H/err"; RC=$?
+check "a HOME past PATH_MAX: the dry run exits 1, no plan" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+# limits that cannot be read: in doubt the plan says the switch would fail
+printf '#!/bin/sh\nexit 1\n' > "$H/bin/getconf"; chmod +x "$H/bin/getconf"
+run direct --dry-run --json
+check "unreadable filesystem limits: the dry run exits 1, no plan" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+rm -f "$H/bin/getconf"
 run status --json
 check "status still answers: exit 0, JSON" '[ $RC -eq 0 ] && valid_json'
 
