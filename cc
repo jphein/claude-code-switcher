@@ -102,6 +102,16 @@ _ollama_var() {
   echo "$default"
 }
 
+# _url_shown URL: the URL as it may be printed, without user:password@ or the query and fragment, which can carry a
+# credential (xreview #15 r3 #5). env.sh still gets the whole URL.
+_url_shown() {
+  local u="${1%%[?#]*}" scheme="" rest auth
+  if [[ $u == *://* ]]; then scheme="${u%%://*}://"; rest="${u#*://}"; else rest="$u"; fi
+  auth="${rest%%/*}"
+  [[ $auth == *@* ]] && rest="***@${auth##*@}${rest#"$auth"}"   # the host is after the LAST @ of the authority
+  printf '%s%s\n' "$scheme" "$rest"
+}
+
 _ollama_default_model()  { _ollama_var OLLAMA_MODEL "qwen3-coder"; }
 _ollama_url()            { _ollama_var OLLAMA_URL "http://localhost:11434"; }
 _ollama_opus_model()     { _ollama_var OLLAMA_OPUS_MODEL "$(_ollama_default_model)"; }
@@ -138,7 +148,19 @@ with open(p, "w") as f: json.dump(s, f, indent=4)
 }
 
 _write_env() {
-  local provider="$1"
+  local provider="$1" body
+  # The body is built first, then written by one checked printf (xreview #15 r3 #1): a group redirected to the file
+  # returns its LAST line's status, so an earlier failed write (ENOSPC, EFBIG) went unseen. A body whose sources could
+  # not be read is not written at all, and the env.sh already there stays.
+  if ! body=$(_env_body "$provider"); then _cc_failed=1; return 1; fi
+  printf '%s\n' "$body" > "$ENV_FILE" || _cc_failed=1
+  chmod 600 "$ENV_FILE" 2>/dev/null || _cc_failed=1
+}
+
+# _env_body PROVIDER: env.sh's text on stdout; status 1 when a file it needs could not be read. It runs in a command
+# substitution, so it reports failure by its status, never through _cc_failed.
+_env_body() {
+  local provider="$1" bad=0
   {
     echo "# Claude Code active backend: ${provider} ($(date '+%Y-%m-%d %H:%M'))"
     echo "unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN"
@@ -154,7 +176,10 @@ _write_env() {
         ;;
       vertex)
         local proj
-        proj=$("$GCLOUD" config get-value project 2>/dev/null || echo "YOUR_PROJECT")
+        # A dry run never runs gcloud (xreview #15 r3 #2): gcloud writes logs and caches under its own config dir,
+        # outside the sandbox. The dry-run report shows names only, so the project's value is not needed there.
+        if [[ $CC_DRY -eq 1 ]]; then proj="YOUR_PROJECT"
+        else proj=$("$GCLOUD" config get-value project 2>/dev/null || echo "YOUR_PROJECT"); fi
         echo "export CLAUDE_CODE_USE_VERTEX=1"
         echo "export CLOUD_ML_REGION=us-east5"
         echo "export ANTHROPIC_VERTEX_PROJECT_ID=${proj}"
@@ -165,7 +190,7 @@ _write_env() {
         # file wins over the same variable already in the environment, as it did when the file was sourced.
         local f_res f_url f_key
         if [[ -f "${CONFIG_DIR}/foundry.env" && ! -r "${CONFIG_DIR}/foundry.env" ]]; then
-          echo "cc: foundry.env is not readable" >&2; _cc_failed=1
+          echo "cc: foundry.env is not readable" >&2; bad=1
         fi
         f_res=$(_foundry_get ANTHROPIC_FOUNDRY_RESOURCE); f_res=${f_res:-${ANTHROPIC_FOUNDRY_RESOURCE:-}}
         # setup-foundry saves a URL as ANTHROPIC_FOUNDRY_BASE_URL; AZURE_FOUNDRY_ENDPOINT is the older name
@@ -186,7 +211,7 @@ _write_env() {
         # Source saved API key if available
         local direct_env="${CONFIG_DIR}/direct.env"
         if [[ -f "$direct_env" ]]; then
-          cat "$direct_env" || _cc_failed=1   # an unreadable key file fails the switch, not a keyless env.sh
+          cat "$direct_env" || bad=1   # an unreadable key file fails the switch, not a keyless env.sh
         fi
         ;;
       teams)
@@ -238,9 +263,8 @@ _write_env() {
         echo "export ANTHROPIC_DEFAULT_HAIKU_MODEL=$(_ollama_haiku_model)"
         ;;
     esac
-    :   # the group's status is the redirect's, never its last optional line's (xreview #15 r2 #1)
-  } > "$ENV_FILE" || _cc_failed=1
-  chmod 600 "$ENV_FILE" 2>/dev/null || _cc_failed=1
+  }
+  return $bad
 }
 
 # _foundry_get NAME: the value of NAME in foundry.env, read as data (`[export ]NAME=value`, the value optionally in one
@@ -989,7 +1013,15 @@ case "$CMD" in
       fi
       ollama_env=$(_ollama_env)
       if [[ -f "$ollama_env" ]]; then
-        sed -i "s|^export OLLAMA_MODEL=.*|export OLLAMA_MODEL=\"${2}\"|" "$ollama_env" || _cc_failed=1
+        # replace the line, or add it when the file has none (xreview #15 r3 #4: a URL-only file kept the default)
+        _og=0; grep -q '^export *OLLAMA_MODEL=' "$ollama_env" || _og=$?
+        if [[ $_og -eq 0 ]]; then
+          sed -i "s|^export *OLLAMA_MODEL=.*|export OLLAMA_MODEL=\"${2}\"|" "$ollama_env" || _cc_failed=1
+        elif [[ $_og -eq 1 ]]; then
+          printf 'export OLLAMA_MODEL="%s"\n' "$2" >> "$ollama_env" || _cc_failed=1
+        else
+          echo "  ✗ cannot read ${ollama_env}" >&2; _cc_failed=1
+        fi
       else
         mkdir -p "$CONFIG_DIR"
         cat > "$ollama_env" <<EOF || _cc_failed=1
@@ -1008,7 +1040,7 @@ EOF
     _set_model "$ollama_model"
     echo ""
     echo "  → Switched to Ollama (model: ${ollama_model})"
-    echo "    URL: $(_ollama_url)"
+    echo "    URL: $(_url_shown "$(_ollama_url)")"
     if [[ "${CC_AUTO_SOURCE:-}" != "1" ]]; then
       echo "    Run: source ~/.config/claude-code/env.sh   (or open a new terminal)"
     fi
@@ -1116,7 +1148,8 @@ EOF
     ;;
 
   status|"")
-    if [[ $CC_JSON -eq 1 ]]; then _status_json; else _status; fi
+    # a JSON form that could not be produced is a failure, never an empty exit 0 (xreview #15 r3 #3)
+    if [[ $CC_JSON -eq 1 ]]; then _status_json || _cc_failed=1; else _status; fi
     ;;
 
   help|-h|--help)
@@ -1290,7 +1323,8 @@ EOF
 
   version)
     if [[ $CC_JSON -eq 1 ]]; then
-      CC_J_VERSION="$CC_VERSION" python3 -c 'import json, os; print(json.dumps({"version": os.environ["CC_J_VERSION"]}))'
+      CC_J_VERSION="$CC_VERSION" python3 -c 'import json, os; print(json.dumps({"version": os.environ["CC_J_VERSION"]}))' \
+        || _cc_failed=1
     else
       echo "claude-code-switcher v${CC_VERSION}"
     fi
@@ -1305,11 +1339,12 @@ esac
 # ── After a switch: the dry-run plan, or the --json result ────────────────────
 if [[ $_cc_failed -ne 0 ]]; then
   if [[ $CC_DRY -eq 1 ]]; then echo "cc --dry-run: this switch would fail (see above); nothing was written" >&2
-  else echo "cc: the switch did not complete (see above)" >&2; fi
+  elif [[ $_cc_writes == 1 ]]; then echo "cc: the switch did not complete (see above)" >&2
+  else echo "cc: ${CMD:-status} failed (see above)" >&2; fi
   exit 1
 fi
 if [[ $CC_DRY -eq 1 ]]; then
   _dry_report >&3 || { echo "cc: the dry-run report failed; nothing was written" >&2; exit 1; }
 elif [[ $CC_JSON -eq 1 && $_cc_writes == 1 ]]; then
-  _result_json >&3
+  _result_json >&3 || { echo "cc: the switch was made, but its JSON result could not be produced" >&2; exit 1; }
 fi

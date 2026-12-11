@@ -244,6 +244,48 @@ check "real run: env.sh exports the real account path" 'grep -qx "export CLAUDE_
 run account default
 check "a second account replaces the first" '[ "$(grep -c "^export CLAUDE_CONFIG_DIR=" "$H/.config/claude-code/env.sh")" = 1 ] && grep -qx "export CLAUDE_CONFIG_DIR=$H/.claude" "$H/.config/claude-code/env.sh"'
 
+echo "a failed write in the middle of env.sh fails the switch (xreview #15 r3 #1)"
+# RLIMIT_FSIZE makes a write past 2 KiB fail with EFBIG (SIGXFSZ ignored, which survives exec): the long URL line fails
+# and the shorter lines after it would hide that if the status were the last line's
+fresh_home; long=$(printf 'a%.0s' $(seq 3000))
+printf 'export OLLAMA_URL="http://localhost:11434/%s"\n' "$long" > "$H/.config/claude-code/ollama.env"
+HOME="$H" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 bash -c 'ulimit -f 2; trap "" XFSZ; exec bash "$0" "$@"' "$CC" ollama --json \
+  > "$H/out" 2> "$H/err"; RC=$?
+check "exit 1, no ok:true on stdout" '[ $RC -eq 1 ] && ! grep -q "\"ok\": true" "$H/out"'
+
+echo "a vertex dry run never runs gcloud (xreview #15 r3 #2)"
+fresh_home; printf '#!/bin/sh\ntouch "$HOME/gcloud-ran"\necho stubproj\n' > "$H/bin/gcloud"; chmod +x "$H/bin/gcloud"
+before=$(snap); run --dry-run vertex --json
+check "dry run: exit 0, gcloud not run, nothing written" '[ $RC -eq 0 ] && [ ! -e "$H/gcloud-ran" ] && [ "$(snap)" = "$before" ]'
+run vertex
+check "real run: the stub is the gcloud cc runs (positive control)" '[ -e "$H/gcloud-ran" ] && grep -qx "export ANTHROPIC_VERTEX_PROJECT_ID=stubproj" "$H/.config/claude-code/env.sh"'
+
+echo "a JSON form that cannot be produced exits 1 (xreview #15 r3 #3)"
+fresh_home; printf '#!/bin/sh\nexit 3\n' > "$H/bin/python3"; chmod +x "$H/bin/python3"
+run status --json
+check "status --json: exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+run version --json
+check "version --json: exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+fresh_home; printf '#!/bin/sh\ncase "$*" in *CC_J_CMD*) exit 3 ;; esac\nexec /usr/bin/python3 "$@"\n' > "$H/bin/python3"; chmod +x "$H/bin/python3"
+run direct --json
+check "a switch whose JSON result fails: exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+
+echo "ollama MODEL with a URL-only ollama.env adds the model line (xreview #15 r3 #4)"
+fresh_home; printf 'export OLLAMA_URL="http://localhost:11434"\n' > "$H/.config/claude-code/ollama.env"
+before=$(snap); run --dry-run ollama mymodel --json
+check "dry run: exit 0, nothing written" '[ $RC -eq 0 ] && [ "$(snap)" = "$before" ]'
+run ollama mymodel --json
+check "real run: ollama.env and env.sh name the model" '[ $RC -eq 0 ] && grep -qx "export OLLAMA_MODEL=\"mymodel\"" "$H/.config/claude-code/ollama.env" && grep -qx "export ANTHROPIC_MODEL=mymodel" "$H/.config/claude-code/env.sh"'
+
+echo "a credential in the ollama URL is never printed (xreview #15 r3 #5)"
+fresh_home; printf 'export OLLAMA_URL="http://u:PWSECRET_x@gpu0:11434/v1?token=QSECRET_y"\n' > "$H/.config/claude-code/ollama.env"
+run ollama --json
+check "--json: neither secret on stdout or stderr" '[ $RC -eq 0 ] && ! grep -q "PWSECRET\|QSECRET" "$H/out" "$H/err"'
+check "--json: the host is still shown" 'grep -q "URL: http://\*\*\*@gpu0:11434/v1$" "$H/err"'
+run ollama
+check "human run: neither secret printed" '[ $RC -eq 0 ] && ! grep -q "PWSECRET\|QSECRET" "$H/out" "$H/err"'
+check "env.sh still gets the whole URL" 'grep -q "ANTHROPIC_BASE_URL=http://u:PWSECRET_x@gpu0:11434/v1?token=QSECRET_y" "$H/.config/claude-code/env.sh"'
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
