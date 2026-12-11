@@ -237,6 +237,20 @@ if [ "$(id -u)" -ne 0 ]; then
   check "real run on an unwritable env.sh: exit 1 (control), env.sh still read-only" '[ $RC -eq 1 ] && [ "$(stat -c %a "$H/.config/claude-code/env.sh")" = 444 ]'
   run direct --dry-run --json
   check "the dry run on it: exit 1, no plan" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+  # an env.sh another user owns, mode 666: the write works but the real switch's chmod 600 cannot (xreview #15 r15 #1).
+  # Needs a file owned by someone else, so it runs only where sudo asks no password.
+  if sudo -n true 2>/dev/null; then
+    fresh_home; sudo -n chown root "$H/.config/claude-code/env.sh" && sudo -n chmod 666 "$H/.config/claude-code/env.sh"
+    run direct --json
+    check "real run on someone else's 666 env.sh: exit 1 (control)" '[ $RC -eq 1 ]'
+    run direct --dry-run --json
+    check "the dry run on someone else's env.sh: exit 1, no plan" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+    run sonnet --dry-run --json
+    check "a switch that leaves env.sh alone still plans" '[ $RC -eq 0 ] && valid_json'
+    sudo -n rm -f "$H/.config/claude-code/env.sh"
+  else
+    echo "  SKIP  the foreign-owner env.sh case needs passwordless sudo"
+  fi
   # a config dir this user cannot add files to: the real switch cannot create ollama.env, so the plan cannot either
   fresh_home; chmod 500 "$H/.config/claude-code"
   run ollama mymodel --json

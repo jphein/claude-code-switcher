@@ -893,7 +893,8 @@ _dry_setup() {
       case "$n" in
         active-backend|env.sh|teamclaude.env|ollama.env)
           cp -p -- "$f" "$_cc_sbx/cfg/$n" || exit 1
-          [[ -w "$f" ]] || chmod a-w -- "$_cc_sbx/cfg/$n" || exit 1 ;;
+          # env.sh is always chmodded after its write, which only its owner can do (xreview #15 r15 #1)
+          [[ -w "$f" && ( "$n" != env.sh || -O "$f" ) ]] || chmod a-w -- "$_cc_sbx/cfg/$n" || exit 1 ;;
         *) ln -s -- "$f" "$_cc_sbx/cfg/$n" || exit 1 ;;
       esac
     done
