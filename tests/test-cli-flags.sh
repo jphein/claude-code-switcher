@@ -289,6 +289,9 @@ fresh_home; printf 'export OLLAMA_URL="//u:PWSECRET_x@gpu0:11434/v1"\n' > "$H/.c
 run ollama --json
 check "a //host URL with userinfo: no secret printed (xreview #15 r4 #1)" '[ $RC -eq 0 ] && ! grep -q PWSECRET "$H/out" "$H/err"'
 check "a //host URL is shown as //***@host" 'grep -q "URL: //\*\*\*@gpu0:11434/v1$" "$H/err"'
+fresh_home; printf 'export OLLAMA_URL="u:PWSECRET_x@gpu0:11434/v1//extra"\n' > "$H/.config/claude-code/ollama.env"
+run ollama --json
+check "a scheme-less URL with a // in its path: no secret printed (xreview #15 r5 #1)" '[ $RC -eq 0 ] && ! grep -q PWSECRET "$H/out" "$H/err"'
 
 echo "an ollama.env with no final newline keeps its lines apart (xreview #15 r4 #2)"
 fresh_home; printf 'export OLLAMA_URL="http://gpu0:11434"' > "$H/.config/claude-code/ollama.env"

@@ -106,8 +106,10 @@ _ollama_var() {
 # credential (xreview #15 r3 #5). env.sh still gets the whole URL.
 _url_shown() {
   local u="${1%%[?#]*}" pre=""
-  if [[ $u == *//* ]]; then pre="${u%%//*}//"; u="${u#*//}"; fi   # scheme://, or a bare // (xreview #15 r4 #1)
-  # Any @ after the // hides everything before the LAST one: a stray @ in a path is over-hidden, never a password shown.
+  # Only a LEADING scheme:// or bare // is kept (xreview #15 r4 #1, r5 #1): a // later in the path is not a prefix, so
+  # a scheme-less u:pw@host/a//b is hidden too.
+  if [[ $u =~ ^([A-Za-z][A-Za-z0-9+.-]*:)?// ]]; then pre="${BASH_REMATCH[0]}"; u="${u#"$pre"}"; fi
+  # Any @ left hides everything before the LAST one: a stray @ in a path is over-hidden, never a password shown.
   [[ $u == *@* ]] && u="***@${u##*@}"
   printf '%s%s\n' "$pre" "$u"
 }
