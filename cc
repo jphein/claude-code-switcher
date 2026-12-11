@@ -105,11 +105,11 @@ _ollama_var() {
 # _url_shown URL: the URL as it may be printed, without user:password@ or the query and fragment, which can carry a
 # credential (xreview #15 r3 #5). env.sh still gets the whole URL.
 _url_shown() {
-  local u="${1%%[?#]*}" scheme="" rest auth
-  if [[ $u == *://* ]]; then scheme="${u%%://*}://"; rest="${u#*://}"; else rest="$u"; fi
-  auth="${rest%%/*}"
-  [[ $auth == *@* ]] && rest="***@${auth##*@}${rest#"$auth"}"   # the host is after the LAST @ of the authority
-  printf '%s%s\n' "$scheme" "$rest"
+  local u="${1%%[?#]*}" pre=""
+  if [[ $u == *//* ]]; then pre="${u%%//*}//"; u="${u#*//}"; fi   # scheme://, or a bare // (xreview #15 r4 #1)
+  # Any @ after the // hides everything before the LAST one: a stray @ in a path is over-hidden, never a password shown.
+  [[ $u == *@* ]] && u="***@${u##*@}"
+  printf '%s%s\n' "$pre" "$u"
 }
 
 _ollama_default_model()  { _ollama_var OLLAMA_MODEL "qwen3-coder"; }
@@ -228,6 +228,8 @@ _env_body() {
         if command -v teamclaude &>/dev/null; then
           # The CLI's output is data: only allowlisted values are read from it (_tc_env_lines). Its stderr is
           # dropped, not relayed, so a diagnostic that names a proxy URL or key never reaches the terminal.
+          # A dry run runs this too, and it is the only outside command a dry run runs: `teamclaude env` only reads
+          # (envCommand → loadConfig, a readFile; teamclaude src/index.js), and its output is what makes the plan true.
           local tc_raw tc_rc
           tc_raw=$(teamclaude env $tc_mitm 2>/dev/null); tc_rc=$?
           tc_clean=$(printf '%s\n' "$tc_raw" | _tc_env_lines "$tc_mitm")
@@ -253,6 +255,8 @@ _env_body() {
         ;;
       ollama)
         # Local Ollama — Anthropic-compatible API (requires Ollama v0.14+)
+        # an ollama.env that cannot be read fails the switch; its readers would quietly use the defaults (xreview #15 r4 #3)
+        if [[ -f "$(_ollama_env)" && ! -r "$(_ollama_env)" ]]; then echo "cc: ollama.env is not readable" >&2; bad=1; fi
         local url; url=$(_ollama_url)
         echo "unset ANTHROPIC_API_KEY"
         echo "export ANTHROPIC_BASE_URL=${url}"
@@ -1018,7 +1022,9 @@ case "$CMD" in
         if [[ $_og -eq 0 ]]; then
           sed -i "s|^export *OLLAMA_MODEL=.*|export OLLAMA_MODEL=\"${2}\"|" "$ollama_env" || _cc_failed=1
         elif [[ $_og -eq 1 ]]; then
-          printf 'export OLLAMA_MODEL="%s"\n' "$2" >> "$ollama_env" || _cc_failed=1
+          # a file whose last line has no newline gets one first, or the line would join it (xreview #15 r4 #2)
+          _onl=""; [[ -s "$ollama_env" && -n "$(tail -c1 "$ollama_env")" ]] && _onl=$'\n'
+          printf '%sexport OLLAMA_MODEL="%s"\n' "$_onl" "$2" >> "$ollama_env" || _cc_failed=1
         else
           echo "  ✗ cannot read ${ollama_env}" >&2; _cc_failed=1
         fi

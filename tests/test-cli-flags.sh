@@ -285,6 +285,25 @@ check "--json: the host is still shown" 'grep -q "URL: http://\*\*\*@gpu0:11434/
 run ollama
 check "human run: neither secret printed" '[ $RC -eq 0 ] && ! grep -q "PWSECRET\|QSECRET" "$H/out" "$H/err"'
 check "env.sh still gets the whole URL" 'grep -q "ANTHROPIC_BASE_URL=http://u:PWSECRET_x@gpu0:11434/v1?token=QSECRET_y" "$H/.config/claude-code/env.sh"'
+fresh_home; printf 'export OLLAMA_URL="//u:PWSECRET_x@gpu0:11434/v1"\n' > "$H/.config/claude-code/ollama.env"
+run ollama --json
+check "a //host URL with userinfo: no secret printed (xreview #15 r4 #1)" '[ $RC -eq 0 ] && ! grep -q PWSECRET "$H/out" "$H/err"'
+check "a //host URL is shown as //***@host" 'grep -q "URL: //\*\*\*@gpu0:11434/v1$" "$H/err"'
+
+echo "an ollama.env with no final newline keeps its lines apart (xreview #15 r4 #2)"
+fresh_home; printf 'export OLLAMA_URL="http://gpu0:11434"' > "$H/.config/claude-code/ollama.env"
+run ollama mymodel --json
+check "both lines whole, the model used" '[ $RC -eq 0 ] && grep -qx "export OLLAMA_URL=\"http://gpu0:11434\"" "$H/.config/claude-code/ollama.env" && grep -qx "export OLLAMA_MODEL=\"mymodel\"" "$H/.config/claude-code/ollama.env" && grep -qx "export ANTHROPIC_MODEL=mymodel" "$H/.config/claude-code/env.sh"'
+
+echo "an unreadable ollama.env fails the switch (xreview #15 r4 #3)"
+if [ "$(id -u)" -ne 0 ]; then
+  fresh_home; printf 'export OLLAMA_MODEL="custom"\n' > "$H/.config/claude-code/ollama.env"; chmod 000 "$H/.config/claude-code/ollama.env"
+  envb=$(sha256sum < "$H/.config/claude-code/env.sh"); run ollama --json
+  check "exit 1, nothing on stdout, env.sh kept" '[ $RC -eq 1 ] && [ ! -s "$H/out" ] && [ "$(sha256sum < "$H/.config/claude-code/env.sh")" = "$envb" ]'
+  chmod 600 "$H/.config/claude-code/ollama.env"
+else
+  echo "  SKIP  the unreadable-file case needs an unprivileged user"
+fi
 
 echo
 echo "$pass passed, $fail failed"
