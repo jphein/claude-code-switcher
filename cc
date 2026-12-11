@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # cc — Claude Code backend & model switcher
 # Commands: teams | teamclaude [--mitm] | direct | bedrock | vertex | foundry | ollama [MODEL] | opus | opus45 | sonnet | sonnet45 | haiku | check | status | setup-* | help
+# Flags, anywhere in the arguments: --json (one JSON object on stdout, the human text on stderr) and --dry-run (a
+# command that writes runs against a sandbox and reports what it would change, by name only; nothing else is written).
+CC_VERSION=1.1.0
 
 CONFIG_DIR="${HOME}/.config/claude-code"
 ACTIVE_FILE="${CONFIG_DIR}/active-backend"
@@ -9,6 +12,19 @@ SETTINGS="${HOME}/.claude/settings.json"
 GCLOUD=$(command -v gcloud 2>/dev/null || echo "${HOME}/google-cloud-sdk/bin/gcloud")
 
 mkdir -p "$CONFIG_DIR"
+
+# ── Global flags ──────────────────────────────────────────────────────────────
+# --json and --dry-run are taken out wherever they stand, so a subcommand's own arguments keep their places
+# (cc teamclaude --dry-run --mitm is cc teamclaude --mitm, dry).
+CC_JSON=0; CC_DRY=0; _cc_args=()
+for _a in "$@"; do
+  case "$_a" in
+    --json) CC_JSON=1 ;;
+    --dry-run) CC_DRY=1 ;;
+    *) _cc_args+=("$_a") ;;
+  esac
+done
+set -- "${_cc_args[@]}"
 
 # ── Model IDs per provider ───────────────────────────────────────────────────
 _opus_model() {
@@ -721,8 +737,147 @@ _status_full() {
   _check "${@}"
 }
 
+# ── --json / --dry-run helpers ────────────────────────────────────────────────
+# Values reach Python as data (environment), never spliced into its source (xreview PR 11 r2).
+_status_json() {
+  CC_J_PROVIDER="$(_active)" CC_J_MODEL="$(_current_model)" CC_J_VERSION="$CC_VERSION" CC_J_ENV="$ENV_FILE" \
+  CC_J_CFG="$CONFIG_DIR" python3 -c '
+import json, os
+e = os.environ
+print(json.dumps({"provider": e["CC_J_PROVIDER"], "model": e["CC_J_MODEL"], "version": e["CC_J_VERSION"],
+                  "env_file": e["CC_J_ENV"], "config_dir": e["CC_J_CFG"]}))
+'
+}
+
+_result_json() {
+  CC_J_CMD="$CMD" CC_J_PROVIDER="$(_active)" CC_J_MODEL="$(_current_model)" python3 -c '
+import json, os
+e = os.environ
+print(json.dumps({"ok": True, "dry_run": False, "command": e["CC_J_CMD"], "provider": e["CC_J_PROVIDER"],
+                  "model": e["CC_J_MODEL"]}))
+'
+}
+
+# The dry-run sandbox lives inside the config dir (mode 0700), so the copies it holds (env.sh can carry an API key)
+# get the same protection as the originals and never land in /tmp. Files cc writes are copied in; everything else is
+# a symlink, read-only for cc. settings.json is copied in. The sandbox is removed on any exit.
+_dry_setup() {
+  _cc_real_cfg=$CONFIG_DIR; _cc_real_settings=$SETTINGS
+  # a sandbox older than an hour is one a killed run (SIGKILL skips the trap) left behind
+  find "$CONFIG_DIR" -maxdepth 1 -type d -name '.dry-run.*' -mmin +60 -exec rm -rf {} + 2>/dev/null
+  _cc_sbx=$(mktemp -d "$CONFIG_DIR/.dry-run.XXXXXX") || { echo "cc: cannot make a dry-run sandbox in $CONFIG_DIR" >&2; exit 1; }
+  trap 'rm -rf "$_cc_sbx"' EXIT
+  trap 'exit 130' INT TERM
+  chmod 700 "$_cc_sbx"
+  local f n
+  for f in "$CONFIG_DIR"/* "$CONFIG_DIR"/.[!.]*; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    n=${f##*/}
+    case "$n" in .dry-run.*) continue ;; esac
+    case "$n" in
+      active-backend|env.sh|teamclaude.env|ollama.env) cp -p "$f" "$_cc_sbx/$n" || exit 1 ;;
+      *) ln -s "$f" "$_cc_sbx/$n" || exit 1 ;;
+    esac
+  done
+  if [[ -f "$SETTINGS" ]]; then cp -p "$SETTINGS" "$_cc_sbx/settings.json" || exit 1; SETTINGS="$_cc_sbx/settings.json"
+  else SETTINGS="$_cc_sbx/settings.json.absent"; fi
+  CONFIG_DIR=$_cc_sbx; ACTIVE_FILE="$CONFIG_DIR/active-backend"; ENV_FILE="$CONFIG_DIR/env.sh"
+}
+
+# What the sandboxed run changed, against the real files: backend, model, env.sh by variable NAME (values are never
+# printed: env.sh can carry an API key), and the files that would change.
+_dry_report() {
+  CC_REAL="$_cc_real_cfg" CC_SBX="$_cc_sbx" CC_REAL_SETTINGS="$_cc_real_settings" CC_SBX_SETTINGS="$SETTINGS" \
+  CC_J_CMD="$CMD" CC_J_JSON="$CC_JSON" python3 -c '
+import json, os, re
+e = os.environ
+R, S = e["CC_REAL"], e["CC_SBX"]
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
+def read(p):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f: return f.read()
+    except OSError: return None
+def envmap(text):
+    exp, uns = {}, set()
+    for line in (text or "").splitlines():
+        line = line.strip()
+        m = re.match(r"export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if m:
+            exp[m.group(1)] = m.group(2); uns.discard(m.group(1)); continue
+        m = re.match(r"unset\s+(.*)$", line)
+        if m:
+            for n in m.group(1).split("#")[0].split():
+                if NAME.match(n): uns.add(n); exp.pop(n, None)
+    return exp, uns
+def model(p):
+    try:
+        with open(p) as f: return str(json.load(f).get("model", "unknown"))
+    except Exception: return "unknown"
+def settings(p):
+    try:
+        with open(p) as f: return json.load(f)
+    except Exception: return None
+def active(d):
+    t = read(os.path.join(d, "active-backend"))
+    return t.strip() if t else "direct"
+def body(t, name):
+    if t is None or name != "env.sh": return t
+    return "\n".join(l for l in t.splitlines() if not l.startswith("# Claude Code active backend:"))
+bexp, _ = envmap(read(os.path.join(R, "env.sh")))
+aexp, auns = envmap(read(os.path.join(S, "env.sh")))
+env = {"set": sorted(aexp), "unset": sorted(auns - set(aexp)),
+       "changed": sorted(n for n in aexp if bexp.get(n) != aexp[n]),
+       "dropped": sorted(n for n in bexp if n not in aexp)}
+files = []
+for n in sorted(os.listdir(S)):
+    p = os.path.join(S, n)
+    if n.startswith("settings.json") or os.path.islink(p) or not os.path.isfile(p): continue
+    if body(read(p), n) != body(read(os.path.join(R, n)), n): files.append(n)
+if settings(e["CC_SBX_SETTINGS"]) != settings(e["CC_REAL_SETTINGS"]): files.append("settings.json")
+plan = {"dry_run": True, "command": e["CC_J_CMD"],
+        "backend": {"from": active(R), "to": active(S)},
+        "model": {"from": model(e["CC_REAL_SETTINGS"]), "to": model(e["CC_SBX_SETTINGS"])},
+        "env": env, "files": files}
+if e["CC_J_JSON"] == "1":
+    print(json.dumps(plan)); raise SystemExit
+def ft(d): return d["from"] if d["from"] == d["to"] else d["from"] + " \u2192 " + d["to"]
+def same(d): return " (unchanged)" if d["from"] == d["to"] else ""
+print("")
+print("  cc --dry-run " + e["CC_J_CMD"] + ": nothing written")
+print("    backend : " + ft(plan["backend"]) + same(plan["backend"]))
+print("    model   : " + ft(plan["model"]) + same(plan["model"]))
+parts = [w + " " + " ".join(env[k]) for w, k in (("sets", "changed"), ("drops", "dropped")) if env[k]]
+print("    env.sh  : " + ("; ".join(parts) if parts else "no variable changes") + " (names only)")
+print("    files   : " + (" ".join(files) if files else "none"))
+print("")
+'
+}
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 CMD="${1:-status}"
+
+# Which commands take which flag. Writers: every switch. Read-only: status, version, account (list), usage (its own
+# --json). Anything else (setup-* prompt and write keys; check/scan may bill) refuses the flag it cannot honour.
+case "$CMD" in
+  teams|direct|bedrock|vertex|foundry|teamclaude|ollama|opus|opus45|sonnet|sonnet45|haiku) _cc_writes=1 ;;
+  account) [[ -n "${2:-}" ]] && _cc_writes=1 || _cc_writes=0 ;;
+  status|version|usage) _cc_writes=0 ;;
+  *) _cc_writes=x ;;
+esac
+if [[ $CC_JSON -eq 1 && ( $_cc_writes == x || $CMD == account && $_cc_writes -eq 0 ) ]]; then
+  echo "cc: --json is not supported for '${CMD}' (status, version, usage and the switch commands take it)" >&2; exit 2
+fi
+if [[ $CC_DRY -eq 1 && ( $_cc_writes == x || $CMD == usage ) ]]; then
+  echo "cc: --dry-run is not supported for '${CMD}' (the switch commands, teamclaude, ollama and account NAME take it)" >&2; exit 2
+fi
+[[ $CC_DRY -eq 1 && $_cc_writes == 1 ]] || CC_DRY=0   # on a read-only command a dry run is the command itself
+exec 3>&1
+if [[ $CC_DRY -eq 1 ]]; then
+  _dry_setup
+  exec 1>/dev/null        # the command's own text ("Switched to ...") would describe a write that is not happening
+elif [[ $CC_JSON -eq 1 && $_cc_writes == 1 ]]; then
+  exec 1>&2               # the human text goes to stderr; stdout carries only the JSON
+fi
 
 case "$CMD" in
   teams|direct|bedrock|vertex|foundry)
@@ -897,7 +1052,7 @@ EOF
     ;;
 
   status|"")
-    _status
+    if [[ $CC_JSON -eq 1 ]]; then _status_json; else _status; fi
     ;;
 
   help|-h|--help)
@@ -939,6 +1094,11 @@ EOF
     echo "    cc account           List available accounts"
     echo "    cc account NAME      Switch to a specific account"
     echo ""
+    echo "  FLAGS  (anywhere in the arguments)"
+    echo "    --json        One JSON object on stdout (status, version, usage, every switch); text goes to stderr"
+    echo "    --dry-run     Show what a switch would change (backend, model, env.sh names, files); writes nothing"
+    echo "                  e.g. cc --dry-run direct   cc haiku --dry-run --json"
+    echo ""
     echo "  INFO"
     echo "    cc            Show current provider + model"
     echo "    cc status     Same as above"
@@ -964,6 +1124,7 @@ EOF
   usage)
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     shift
+    [[ $CC_JSON -eq 1 ]] && set -- "$@" --json   # cc-usage has its own --json
     exec /usr/bin/python3 "${SCRIPT_DIR}/cc-usage" "$@"
     ;;
 
@@ -1056,7 +1217,11 @@ EOF
     ;;
 
   version)
-    echo "claude-code-switcher v1.0.0"
+    if [[ $CC_JSON -eq 1 ]]; then
+      CC_J_VERSION="$CC_VERSION" python3 -c 'import json, os; print(json.dumps({"version": os.environ["CC_J_VERSION"]}))'
+    else
+      echo "claude-code-switcher v${CC_VERSION}"
+    fi
     ;;
 
   *)
@@ -1064,3 +1229,10 @@ EOF
     exit 1
     ;;
 esac
+
+# ── After a switch: the dry-run plan, or the --json result ────────────────────
+if [[ $CC_DRY -eq 1 ]]; then
+  _dry_report >&3 || { echo "cc: the dry-run report failed; nothing was written" >&2; exit 1; }
+elif [[ $CC_JSON -eq 1 && $_cc_writes == 1 ]]; then
+  _result_json >&3
+fi
