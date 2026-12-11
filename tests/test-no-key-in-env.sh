@@ -20,6 +20,9 @@ export NODE_EXTRA_CA_CERTS='"'"'/home/u/.config/teamclaude-ca.pem'"'"'
 unset ANTHROPIC_BASE_URL'
   [ -z "$flag" ] && envout='export ANTHROPIC_BASE_URL=http://localhost:3456
 export ANTHROPIC_API_KEY=placeholder'
+  # INJECT=1: the teamclaude CLI itself prints a key as URL userinfo; cc must strip it on every path
+  [ "${INJECT:-}" = 1 ] && envout=${envout//:\/\/127.0.0.1:3456/:\/\/$KEY@127.0.0.1:3456} \
+    && envout=${envout//:\/\/localhost:3456/:\/\/$KEY:x@localhost:3456}
   if [ "$how" = cli ]; then
     printf '#!/bin/sh\ncat <<"X"\n%s\nX\n' "$envout" > "$h/bin/teamclaude"; chmod +x "$h/bin/teamclaude"
   else
@@ -51,5 +54,8 @@ run_case "reverse, cli, remote.env present" "" "$R1" cli; rm -rf "$LAST_HOME"
 run_case "mitm, cli, no remote.env" --mitm "" cli
 grep -q 'teamclaude-remote.env' "$(cat "$LAST_HOME/.envpath")" && bad "no remote.env: no notice" || ok "no remote.env: no notice"
 rm -rf "$LAST_HOME"
+INJECT=1 run_case "mitm, cli prints userinfo, remote.env present" --mitm "$R1" cli; rm -rf "$LAST_HOME"
+INJECT=1 run_case "mitm, cli prints userinfo, no remote.env" --mitm "" cli; rm -rf "$LAST_HOME"
+INJECT=1 run_case "reverse, cached env with userinfo, no remote.env" "" "" cached; rm -rf "$LAST_HOME"
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
