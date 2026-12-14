@@ -26,7 +26,7 @@ check_empty() {
 }
 
 active()  { cat "$ACTIVE_FILE" 2>/dev/null; }
-model()   { python3 -c "import json; print(json.load(open('${SETTINGS}'))['model'])" 2>/dev/null; }
+model()   { head -n 1 "${HOME}/.config/claude-code/model" 2>/dev/null; }   # the host's model file (row 1c891223)
 envgrep() { grep -s "$1" "$ENV_FILE"; }
 
 # Snapshot current state so we can restore it after the tests

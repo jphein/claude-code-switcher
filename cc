@@ -9,6 +9,11 @@ CONFIG_DIR="${HOME}/.config/claude-code"
 ACTIVE_FILE="${CONFIG_DIR}/active-backend"
 ENV_FILE="${CONFIG_DIR}/env.sh"
 SETTINGS="${HOME}/.claude/settings.json"
+# The model choice is per host (row 1c891223): one line in the config dir, never ~/.claude/settings.json, which is
+# tracked in claude-config and shared by every host. Claude Code reads ~/.claude/settings.local.json only as the
+# project-local file of a session rooted at ~, so that file cannot carry it either. env.sh and the claude wrappers
+# export the line as ANTHROPIC_MODEL, which outranks settings.json (and yields to --model and /model).
+MODEL_FILE="${CONFIG_DIR}/model"
 GCLOUD=$(command -v gcloud 2>/dev/null || echo "${HOME}/google-cloud-sdk/bin/gcloud")
 CC_REAL_CONFIG_DIR=$CONFIG_DIR   # account paths resolve here, also in a dry run
 
@@ -134,29 +139,42 @@ _ollama_haiku_model()    { _ollama_var OLLAMA_HAIKU_MODEL "$(_ollama_default_mod
 # ── Helpers ───────────────────────────────────────────────────────────────────
 _active() { cat "$ACTIVE_FILE" 2>/dev/null || echo "direct"; }
 
+# A model id cc will write to the model file: every provider's shape (claude-opus-5-5, us.anthropic.claude-opus-5-5,
+# claude-opus-4-5@20251101, an Ollama name such as deepseek-r1:70b or library/qwen3) and an optional [1m]; at most 128
+# characters. The readers (env.sh, the wrappers) accept the same alphabet and nothing else, so no shell text rides in.
+_cc_model_id_ok() {
+  [[ ${#1} -le 128 && "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:@/-]*(\[1m\])?$ ]]
+}
+
+# The host's model: the model file when it holds a valid id, else what settings.json says (a host that has not run a
+# model command since row 1c891223), else unknown.
 _current_model() {
-  python3 -c "import json; print(json.load(open('${SETTINGS}'))['model'])" 2>/dev/null || echo "unknown"
+  local m=""
+  [[ -f "$MODEL_FILE" ]] && IFS= read -r m < "$MODEL_FILE" 2>/dev/null
+  if [[ -n "$m" ]] && _cc_model_id_ok "$m"; then echo "$m"; return; fi
+  CC_SETTINGS="$SETTINGS" python3 -c '
+import json, os
+print(json.load(open(os.environ["CC_SETTINGS"]))["model"])' 2>/dev/null || echo "unknown"
 }
 
 _set_model() {
-  local model="$1"
-  if [[ -f "$SETTINGS" ]]; then
-    # The path and the model reach Python as data (environment), never spliced into its source (xreview PR 11 r2).
-    if CC_SETTINGS="$SETTINGS" CC_MODEL="$model" python3 -c '
-import json, os
-p = os.environ["CC_SETTINGS"]
-with open(p) as f: s = json.load(f)
-s["model"] = os.environ["CC_MODEL"]
-with open(p, "w") as f: json.dump(s, f, indent=4)
-' 2>/dev/null; then
-      echo "  ✓ model → ${model}"
-    else
-      # (xreview #15 r1 #6) a settings file that is not JSON, or cannot be written, fails the switch
-      echo "  ✗ could not write the model to ${SETTINGS} (not JSON, or not writable)" >&2
-      _cc_failed=1; return 1
-    fi
+  local model="$1" tmp
+  if ! _cc_model_id_ok "$model"; then
+    echo "  ✗ not a model id: not written" >&2; _cc_failed=1; return 1
+  fi
+  # a private temp file in the same directory, then rename: a reader never sees half a line, and a link at the
+  # model file's path is replaced, never written through
+  if mkdir -p -- "$CONFIG_DIR" && tmp=$(mktemp "$CONFIG_DIR/.model.XXXXXX") \
+     && { printf '%s\n' "$model" > "$tmp" && chmod 644 -- "$tmp" && mv -fT -- "$tmp" "$MODEL_FILE" || { rm -f -- "$tmp"; false; }; }; then
+    echo "  ✓ model → ${model} (this host only: ${MODEL_FILE})"
   else
-    echo "  ⚠ ${SETTINGS} not found — set model manually with /model in Claude Code"
+    echo "  ✗ could not write the model to ${MODEL_FILE}" >&2
+    _cc_failed=1; return 1
+  fi
+  # An env.sh from before row 1c891223 has no line that reads the model file, and a shell or wrapper that sources it
+  # would not see the change. Say so; a model command never rewrites env.sh (a provider command does).
+  if [[ -f "$ENV_FILE" ]] && ! grep -q '^# cc-model-file-1$' "$ENV_FILE" 2>/dev/null; then
+    echo "  ⚠ ${ENV_FILE} does not read the model file yet: run cc $(_active) once to refresh it" >&2
   fi
 }
 
@@ -180,6 +198,12 @@ _env_body() {
     echo "unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN"
     echo "unset ANTHROPIC_FOUNDRY_RESOURCE ANTHROPIC_FOUNDRY_BASE_URL ANTHROPIC_FOUNDRY_API_KEY"
     echo "unset ANTHROPIC_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL"
+    # The host's model (row 1c891223), read when env.sh is sourced, so a model command needs no env.sh rewrite. Only
+    # a model id's characters pass (the set _cc_model_id_ok writes); anything else leaves ANTHROPIC_MODEL unset.
+    printf '%s\n' '# cc-model-file-1' \
+      '_cc_m=$(head -n 1 "$HOME/.config/claude-code/model" 2>/dev/null)' \
+      'case $_cc_m in ""|[!A-Za-z0-9]*|*[!]A-Za-z0-9._:@/[-]*) ;; *) if [ ${#_cc_m} -le 128 ]; then export ANTHROPIC_MODEL="$_cc_m"; fi ;; esac' \
+      'unset _cc_m'
     echo "unset CLAUDE_CONFIG_DIR"
     echo "unset HTTPS_PROXY HTTP_PROXY https_proxy http_proxy NODE_EXTRA_CA_CERTS"
     echo "export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1  # Let shell set title (for hostname-in-title)"
@@ -891,6 +915,12 @@ _dry_setup() {
       n=${f##*/}
       case "$n" in .dry-run.*) continue ;; esac
       case "$n" in
+        model)
+          # the model file is replaced by a rename, so its own mode does not matter; what does is what lies at its
+          # path: a link is replaced (kept as a link here), a directory fails the rename (made here too)
+          if [[ -L "$f" ]]; then ln -s -- "$f" "$_cc_sbx/cfg/$n" || exit 1
+          elif [[ -d "$f" ]]; then mkdir -- "$_cc_sbx/cfg/$n" || exit 1
+          else cp -p -- "$f" "$_cc_sbx/cfg/$n" || exit 1; fi ;;
         active-backend|env.sh|teamclaude.env|ollama.env)
           cp -p -- "$f" "$_cc_sbx/cfg/$n" || exit 1
           # env.sh is always chmodded after its write, which only its owner can do (xreview #15 r15 #1)
@@ -908,6 +938,7 @@ _dry_setup() {
     SETTINGS="$_cc_sbx/settings.json"
   else SETTINGS="$_cc_sbx/settings.absent"; fi
   CONFIG_DIR="$_cc_sbx/cfg"; ACTIVE_FILE="$CONFIG_DIR/active-backend"; ENV_FILE="$CONFIG_DIR/env.sh"
+  MODEL_FILE="$CONFIG_DIR/model"
 }
 
 # A sandbox is swept only when it is provably one of cc's and its run is gone (xreview #15 r1 #4): the exact mktemp
@@ -966,7 +997,12 @@ def envmap(text):
             for n in m.group(1).split("#")[0].split():
                 if NAME.match(n): uns.add(n); exp.pop(n, None)
     return exp, uns
-def model(p):
+MID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]*(\[1m\])?$")
+def model(d, p):
+    # the model file first, as _current_model reads it; settings.json for a host that has none yet
+    t = read(os.path.join(d, "model"))
+    m = t.split("\n", 1)[0] if t else ""
+    if m and len(m) <= 128 and MID.match(m): return m
     try:
         with open(p) as f: return str(json.load(f).get("model", "unknown"))
     except Exception: return "unknown"
@@ -993,7 +1029,7 @@ for n in sorted(os.listdir(S)):
 if settings(e["CC_SBX_SETTINGS"]) != settings(e["CC_REAL_SETTINGS"]): files.append("settings.json")
 plan = {"dry_run": True, "command": e["CC_J_CMD"],
         "backend": {"from": active(R), "to": active(S)},
-        "model": {"from": model(e["CC_REAL_SETTINGS"]), "to": model(e["CC_SBX_SETTINGS"])},
+        "model": {"from": model(R, e["CC_REAL_SETTINGS"]), "to": model(S, e["CC_SBX_SETTINGS"])},
         "env": env, "files": files}
 if e["CC_J_JSON"] == "1":
     print(json.dumps(plan)); raise SystemExit

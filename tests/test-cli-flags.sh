@@ -75,7 +75,7 @@ echo "--dry-run haiku (a model switch)"
 fresh_home; before=$(snap); run haiku --dry-run --json
 check "exit 0, JSON" '[ $RC -eq 0 ] && valid_json'
 check "model from/to" '[ "$(js "d[\"model\"][\"from\"]")" = claude-opus-5-5 ] && [ "$(js "d[\"model\"][\"to\"]")" != claude-opus-5-5 ]'
-check "files lists settings.json only" '[ "$(js "d[\"files\"] == [\"settings.json\"]")" = True ]'
+check "files lists the model file only (never settings.json)" '[ "$(js "d[\"files\"] == [\"model\"]")" = True ]'
 check "nothing written" '[ "$(snap)" = "$before" ]'
 
 echo "--dry-run teamclaude --mitm (flag order kept for the subcommand)"
@@ -101,9 +101,9 @@ echo "a real switch with --json"
 fresh_home; run sonnet --json
 check "exit 0, JSON" '[ $RC -eq 0 ] && valid_json'
 check "ok and dry_run false" '[ "$(js "d[\"ok\"]")/$(js "d[\"dry_run\"]")" = True/False ]'
-check "model written" '[ "$(js "d[\"model\"]")" = "$(python3 -c "import json;print(json.load(open(\"$H/.claude/settings.json\"))[\"model\"])")" ]'
+check "model written to the host's model file" '[ "$(js "d[\"model\"]")" = "$(head -n 1 "$H/.config/claude-code/model")" ] && [ "$(js "d[\"model\"]")" != claude-opus-5-5 ]'
 check "human text on stderr" 'grep -q "Sonnet" "$H/err"'
-check "settings keeps its other keys" 'grep -q theme "$H/.claude/settings.json"'
+check "settings.json is left alone (row 1c891223)" '[ "$(cat "$H/.claude/settings.json")" = "{\"model\": \"claude-opus-5-5\", \"theme\": \"dark\"}" ]'
 fresh_home; run direct --json
 check "provider switch: JSON names provider, not the key" '[ "$(js "d[\"provider\"]")" = direct ] && ! grep -q "$SECRET" "$H/out" "$H/err"'
 
@@ -223,14 +223,18 @@ echo "what this user cannot write for real, the dry run cannot write either (xre
 if [ "$(id -u)" -ne 0 ]; then
   # a settings.json owned by someone else: this user's copy of it is writable whatever its mode. The cp stub stands in
   # for that (an unprivileged cp -p keeps no owner), so the sandbox's copy comes out writable.
-  fresh_home; chmod 444 "$H/.claude/settings.json"
-  printf '#!/bin/sh\nfor a; do last=$a; done\n/bin/cp "$@" && /bin/chmod u+w "$last"\n' > "$H/bin/cp"; chmod +x "$H/bin/cp"
+  # a model switch never writes settings.json (row 1c891223), so a read-only one changes nothing for it
+  fresh_home; chmod 444 "$H/.claude/settings.json"; before=$(sha256sum < "$H/.claude/settings.json")
   run sonnet --json
-  check "real run on an unwritable settings.json: exit 1 (control)" '[ $RC -eq 1 ]'
+  check "a read-only settings.json: a model switch still works and leaves it alone" '[ $RC -eq 0 ] && [ "$(sha256sum < "$H/.claude/settings.json")" = "$before" ]'
+  run haiku --dry-run --json
+  check "the dry run plans it the same" '[ $RC -eq 0 ] && valid_json'
+  # a read-only model file is still replaced (by a rename in its directory), for real and in the plan
+  fresh_home; echo claude-opus-5-5 > "$H/.config/claude-code/model"; chmod 444 "$H/.config/claude-code/model"
   run sonnet --dry-run --json
-  check "the dry run: exit 1, no plan" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
-  chmod 644 "$H/.claude/settings.json"; run sonnet --dry-run --json
-  check "a writable settings.json still plans (the stub cp in use)" '[ $RC -eq 0 ] && valid_json'
+  check "a read-only model file: the dry run plans the switch" '[ $RC -eq 0 ] && valid_json'
+  run sonnet --json
+  check "a read-only model file: the real switch replaces it (control)" '[ $RC -eq 0 ] && [ "$(head -n 1 "$H/.config/claude-code/model")" != claude-opus-5-5 ]'
   fresh_home; chmod 444 "$H/.config/claude-code/env.sh"
   printf '#!/bin/sh\nfor a; do last=$a; done\n/bin/cp "$@" && /bin/chmod u+w "$last"\n' > "$H/bin/cp"; chmod +x "$H/bin/cp"
   run direct --json
@@ -297,9 +301,9 @@ run status --json
 check "status still answers: exit 0, JSON" '[ $RC -eq 0 ] && valid_json'
 
 echo "a failed write fails the switch, with no JSON and no plan (xreview #15 r1 #6)"
-fresh_home; echo '{not json' > "$H/.claude/settings.json"
+fresh_home; mkdir "$H/.config/claude-code/model"   # a directory in the way: the rename cannot replace it
 run sonnet --json
-check "real run: exit 1, nothing on stdout" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+check "real run: exit 1, nothing on stdout, nothing moved into the directory" '[ $RC -eq 1 ] && [ ! -s "$H/out" ] && [ -z "$(ls -A "$H/.config/claude-code/model")" ] && [ -z "$(ls -A "$H/.config/claude-code" | grep "^\.model\.")" ]'
 run --dry-run sonnet
 check "dry run: exit 1, nothing on stdout, says it would fail" '[ $RC -eq 1 ] && [ ! -s "$H/out" ] && grep -q "would fail" "$H/err"'
 if [ "$(id -u)" != 0 ]; then
