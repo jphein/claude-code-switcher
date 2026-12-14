@@ -47,7 +47,7 @@ Back to primary?   -->  cc opus    -->  open new session
 1. `cc <provider>` writes three files:
    - `~/.config/claude-code/active-backend` -- persists provider choice
    - `~/.config/claude-code/env.sh` -- env vars for the provider
-   - `~/.claude/settings.json` -- updates `model` field
+   - `~/.config/claude-code/model` -- this host's model (one line); env.sh exports it as `ANTHROPIC_MODEL`. `~/.claude/settings.json` is never written
 
 2. Model commands (opus/opus45/sonnet/sonnet45/haiku) only change the model within the current provider.
 
@@ -69,7 +69,8 @@ Back to primary?   -->  cc opus    -->  open new session
     active-backend  Current provider: teams|direct|bedrock|vertex|foundry
     env.sh          Sourced by shell for provider env vars
 
-~/.claude/settings.json   Claude Code settings (model field)
+~/.config/claude-code/model  This host's model (exported as ANTHROPIC_MODEL; --model and /model still win)
+~/.claude/settings.json   Read only: the model fallback for a host with no model file
 ```
 
 ## Model IDs by Provider

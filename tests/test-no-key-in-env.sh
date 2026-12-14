@@ -180,12 +180,13 @@ INJ="# TEAMCLAUDE_MODEL=$KEY'+open('PWNED','w').write('x')+'"
 run_case "reverse, hostile TEAMCLAUDE_MODEL comment in the cache" "" "" cached "$REV_OUT
 $INJ"
 [ -e "$LAST_HOME/PWNED" ] || [ -e PWNED ] && bad "model comment: no code runs" || ok "model comment: no code runs"
-grep -qF "$KEY" "$LAST_HOME/.claude/settings.json" && bad "model comment: not written to settings.json" || ok "model comment: not written to settings.json"
+grep -qsF "$KEY" "$LAST_HOME/.claude/settings.json" "$LAST_HOME/.config/claude-code/model" && bad "model comment: not written to settings.json or the model file" || ok "model comment: not written to settings.json or the model file"
 grep -q 'TEAMCLAUDE_MODEL' "$LAST_HOME/.config/claude-code/teamclaude.env" && bad "a hostile model comment is gone from the rewritten cache" || ok "a hostile model comment is gone from the rewritten cache"
 rm -rf "$LAST_HOME"; rm -f PWNED
 run_case "reverse, valid TEAMCLAUDE_MODEL comment (positive control)" "" "" cached "$REV_OUT
 # TEAMCLAUDE_MODEL=claude-opus-5-5"
-grep -q '"model": "claude-opus-5-5"' "$LAST_HOME/.claude/settings.json" && ok "a valid model id is applied" || bad "a valid model id is applied ($(cat "$LAST_HOME/.claude/settings.json"))"
+grep -qx 'claude-opus-5-5' "$LAST_HOME/.config/claude-code/model" && ok "a valid model id is applied (the host's model file)" || bad "a valid model id is applied ($(cat "$LAST_HOME/.config/claude-code/model" 2>&1))"
+[ "$(cat "$LAST_HOME/.claude/settings.json")" = '{"model":"x"}' ] && ok "settings.json is left alone (row 1c891223)" || bad "settings.json is left alone (row 1c891223)"
 grep -qx '# TEAMCLAUDE_MODEL=claude-opus-5-5' "$LAST_HOME/.config/claude-code/teamclaude.env" && ok "a valid model comment survives the cache rewrite" || bad "a valid model comment survives the cache rewrite"
 rm -rf "$LAST_HOME"
 # xreview 13 r2 #1: a key inside a model id ('claude-' + a client key) passes a loose model pattern; every segment of a
@@ -193,14 +194,14 @@ rm -rf "$LAST_HOME"
 for how in cli cached; do
   run_case "reverse ($how), a client key inside the model comment" "" "" "$how" "$REV_OUT
 # TEAMCLAUDE_MODEL=claude-${LONGKEY}"
-  if grep -qF "$LONGKEY" "$(last_env)" "$LAST_HOME/.config/claude-code/teamclaude.env" "$LAST_HOME/.claude/settings.json"; then
-    bad "($how) a key-shaped model id reaches env.sh, the cache or settings.json"
-  else ok "($how) a key-shaped model id reaches neither env.sh, the cache nor settings.json"; fi
+  if grep -qsF "$LONGKEY" "$(last_env)" "$LAST_HOME/.config/claude-code/teamclaude.env" "$LAST_HOME/.claude/settings.json" "$LAST_HOME/.config/claude-code/model"; then
+    bad "($how) a key-shaped model id reaches env.sh, the cache, settings.json or the model file"
+  else ok "($how) a key-shaped model id reaches neither env.sh, the cache, settings.json nor the model file"; fi
   rm -rf "$LAST_HOME"
 done
 run_case "reverse, a dated model id (positive control)" "" "" cached "$REV_OUT
 # TEAMCLAUDE_MODEL=claude-sonnet-4-5-20250929[1m]"
-grep -q '"model": "claude-sonnet-4-5-20250929\[1m\]"' "$LAST_HOME/.claude/settings.json" && ok "a dated [1m] model id is applied" || bad "a dated [1m] model id is applied ($(cat "$LAST_HOME/.claude/settings.json"))"
+grep -qxF 'claude-sonnet-4-5-20250929[1m]' "$LAST_HOME/.config/claude-code/model" && ok "a dated [1m] model id is applied" || bad "a dated [1m] model id is applied ($(cat "$LAST_HOME/.config/claude-code/model" 2>&1))"
 rm -rf "$LAST_HOME"
 # xreview 13 r2 #5: when the cache cannot be replaced (mktemp fails here), the old cache must not stay as it was: it is
 # removed, and env.sh says so.

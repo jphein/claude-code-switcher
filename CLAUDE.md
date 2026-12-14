@@ -7,8 +7,9 @@ CLI tool for switching Claude Code between API providers, model tiers, and Teams
 - `cc` — Main bash script (795 lines). Provider switches (incl. Ollama), model tier changes, multi-account management, setup wizards, status, check, help.
 - `cc-scan` — Python script. Tests all 5 models × 5 providers in parallel, renders color matrix. Requires `httpx`.
 - `cc-usage` — Python script. Checks usage/rate limits across multiple Teams accounts. Probes `api.anthropic.com/api/oauth/usage`. Requires `httpx`.
-- `cc-test` — Bash test suite (70 local state checks, no API calls). It writes the real `~/.config/claude-code` and `~/.claude/settings.json`: run it only on a host whose provider you mean to reset.
+- `cc-test` — Bash test suite (70 local state checks, no API calls). It writes the real `~/.config/claude-code` (including the host's `model` file): run it only on a host whose provider you mean to reset.
 - `tests/test-no-key-in-env.sh` — `cc teamclaude` never writes a proxy client key or URL userinfo into env.sh; the host's loopback forwarder (127.0.0.1:3456) holds the key. Runs in a throwaway HOME.
+- `tests/test-model-file.sh` — the per-host model file: model commands never touch settings.json; env.sh exports only a model id's characters (hostile contents stay unset and never run, in dash and bash); links replaced, never written through; an old env.sh is named, not rewritten. Throwaway HOME.
 - `tests/test-cli-flags.sh` — `--json` (one object on stdout, text on stderr) and `--dry-run` (a sandboxed switch reported by variable name, nothing written outside the sandbox, the direct.env key never printed). Runs in a throwaway HOME.
 - `cc-api-test` — Original curl-based API test (superseded by `cc scan`). Paid: needs `--paid`, like `cc check`/`cc scan`/`cc-scan`.
 - `install.sh` — Adds project dir to PATH.
@@ -24,7 +25,8 @@ CLI tool for switching Claude Code between API providers, model tiers, and Teams
 | `~/.config/claude-code/teamclaude.env` | teamclaude proxy URL + tc- key; optional `# TEAMCLAUDE_MODEL=fable` pin restored on switch |
 | `~/.config/claude-code/accounts/<name>/` | Per-account config dirs (each has `.credentials.json`) |
 | `~/.aws/credentials` | AWS credentials for Bedrock |
-| `~/.claude/settings.json` | Claude Code settings (model field) |
+| `~/.config/claude-code/model` | This host's model (one line; row 1c891223). env.sh and the claude wrappers export it as `ANTHROPIC_MODEL` when sourced/launched; `--model` and `/model` still win. Never written to `~/.claude/settings.json`, which claude-config tracks for every host (Claude Code reads `~/.claude/settings.local.json` only as the project-local file of a session rooted at `~`, so that file cannot carry it) |
+| `~/.claude/settings.json` | Read only, as the model fallback for a host with no `model` file yet |
 
 ## Provider Model IDs
 Model IDs vary by provider. The `_opus_model`, `_opus45_model`, `_sonnet_model`, `_sonnet45_model`, `_haiku_model` functions in `cc` handle the mapping. Key differences:

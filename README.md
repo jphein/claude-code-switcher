@@ -74,11 +74,11 @@ With `--paid`, each one sends a real one-token request ("hi", `max_tokens: 1`) t
 Both flags work anywhere in the arguments (`cc --dry-run direct`, `cc haiku --dry-run --json`, `cc teamclaude --dry-run --mitm`).
 
 - **`--json`** prints one JSON object on stdout; the human text goes to stderr. It works for `status` (`provider`, `model`, `version`, `env_file`, `config_dir`), `version`, `usage` (cc-usage's own JSON) and every switch command (`{"ok": true, "dry_run": false, "command", "provider", "model"}`). A command that fails, or whose JSON cannot be produced, exits non-zero with nothing on stdout. Any other command refuses it with exit 2.
-- **`--dry-run`** runs a switch (a provider, `teamclaude [--mitm]`, `ollama [MODEL]`, a model tier, `account NAME`) against a sandbox and reports what it would change: backend from → to, model from → to, the env.sh variables it would set, change or drop, and the files that would change. **Names only:** env.sh can carry an API key (`direct`, `foundry`), so no value is ever printed. Nothing outside the sandbox is written. The sandbox is a 0700 directory inside `~/.config/claude-code` (copies of the files cc writes, links to the rest, and a copy of settings.json), removed on exit. One a killed run left is swept by the next dry run only when it is provably cc's (the mktemp name shape and an owner file), was made in this boot of this machine (the kernel's boot id) and in this pid namespace (a config dir shared with another machine or container keeps the other's; one left by a killed run before a reboot stays until removed by hand), and its run's pid no longer runs; no age is trusted. With no `~/.config/claude-code` yet, a dry run does not create it: the sandbox goes to `$XDG_RUNTIME_DIR`. A switch whose write fails (settings.json not JSON, an unwritable or unreadable file, a full disk) exits 1 with no JSON and no plan. `vertex --dry-run` does not run `gcloud`, which writes its own logs and caches outside the sandbox; the one outside command a dry run runs is `teamclaude env`, which only reads. `setup-*`, `check`, `scan` and `usage` refuse `--dry-run` with exit 2; on `status`, `version` and `account` (the listing) it is the command itself.
+- **`--dry-run`** runs a switch (a provider, `teamclaude [--mitm]`, `ollama [MODEL]`, a model tier, `account NAME`) against a sandbox and reports what it would change: backend from → to, model from → to, the env.sh variables it would set, change or drop, and the files that would change. **Names only:** env.sh can carry an API key (`direct`, `foundry`), so no value is ever printed. Nothing outside the sandbox is written. The sandbox is a 0700 directory inside `~/.config/claude-code` (copies of the files cc writes, links to the rest, and a copy of settings.json, which a switch only reads), removed on exit. One a killed run left is swept by the next dry run only when it is provably cc's (the mktemp name shape and an owner file), was made in this boot of this machine (the kernel's boot id) and in this pid namespace (a config dir shared with another machine or container keeps the other's; one left by a killed run before a reboot stays until removed by hand), and its run's pid no longer runs; no age is trusted. With no `~/.config/claude-code` yet, a dry run does not create it: the sandbox goes to `$XDG_RUNTIME_DIR`. A switch whose write fails (a directory where the model file goes, an unwritable or unreadable file, a full disk) exits 1 with no JSON and no plan. `vertex --dry-run` does not run `gcloud`, which writes its own logs and caches outside the sandbox; the one outside command a dry run runs is `teamclaude env`, which only reads. `setup-*`, `check`, `scan` and `usage` refuse `--dry-run` with exit 2; on `status`, `version` and `account` (the listing) it is the command itself.
 
 ```bash
 cc --dry-run direct          # what would switching to direct change?
-cc haiku --dry-run --json    # {"dry_run": true, "backend": {...}, "model": {"from": ..., "to": ...}, "env": {...}, "files": ["settings.json"]}
+cc haiku --dry-run --json    # {"dry_run": true, "backend": {...}, "model": {"from": ..., "to": ...}, "env": {...}, "files": ["model"]}
 cc status --json | jq -r .provider
 ```
 
@@ -117,7 +117,7 @@ Back to primary?   -->  cc opus    -->  open new session
 1. `cc <provider>` writes three files:
    - `~/.config/claude-code/active-backend` -- persists provider choice
    - `~/.config/claude-code/env.sh` -- env vars for the provider
-   - `~/.claude/settings.json` -- updates `model` field
+   - `~/.config/claude-code/model` -- this host's model (one line); env.sh exports it as `ANTHROPIC_MODEL`. `~/.claude/settings.json` is never written
 
 2. Model commands (opus/opus45/sonnet/sonnet45/haiku) only change the model within the current provider.
 
@@ -144,7 +144,8 @@ Back to primary?   -->  cc opus    -->  open new session
     foundry.env     Azure endpoint + key (from cc setup-foundry)
 
 ~/.aws/credentials        AWS credentials (from cc setup-bedrock)
-~/.claude/settings.json   Claude Code settings (model field)
+~/.config/claude-code/model  This host's model (exported as ANTHROPIC_MODEL; --model and /model still win)
+~/.claude/settings.json   Read only: the model fallback for a host with no model file
 ```
 
 ## Model IDs by Provider
