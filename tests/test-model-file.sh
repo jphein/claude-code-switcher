@@ -115,6 +115,28 @@ else
   echo "  SKIP  setsid is needed to signal the run's process group"
 fi
 
+if command -v setsid >/dev/null; then
+  # a pause after the temp file exists and before its rename: the trap names it (xreview PR 17 r2 #1)
+  fresh_home; run direct
+  printf '#!/bin/sh\nsleep 3\nexec /bin/chmod "$@"\n' > "$H/bin/chmod"; chmod +x "$H/bin/chmod"
+  HOME="$H" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 setsid bash "$CC" haiku > /dev/null 2>&1 &
+  pid=$!; sleep 1; pre=$(ls -A "$H/.config/claude-code" | grep -c "^\.model\.")
+  kill -TERM -- "-$pid" 2>/dev/null; wait "$pid"; rc=$?
+  rm -f "$H/bin/chmod"
+  check "TERM after the temp file exists: it was there, and is gone" '[ "$pre" -eq 1 ] && [ $rc -ne 0 ] && [ -z "$(ls -A "$H/.config/claude-code" | grep "^\.model\.")" ] && [ "$(MF)" = claude-opus-5-5 ]'
+fi
+
+echo "the reader, cc and the dry-run plan apply one rule to brackets (xreview PR 17 r2 #2)"
+fresh_home; run direct
+for v in 'foo[2m]' 'x[1m][1m]' 'claude[1m]x' 'a]b' 'a[b' 'claude-opus-5-5[1m'; do
+  printf '%s\n' "$v" > "$H/.config/claude-code/model"
+  run teamclaude --dry-run --json
+  check "[$v]: not exported, and the plan says unset" '[ "$(sourced_dash)" = unset ] && [ "$(sourced_bash)" = unset ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1]))[\"env\"]; assert \"ANTHROPIC_MODEL\" not in d[\"set\"]" "$H/out"'
+done
+printf 'x[1m]\n' > "$H/.config/claude-code/model"
+run teamclaude --dry-run --json
+check "[x[1m]]: exported, and the plan says set" '[ "$(sourced_dash)" = "x[1m]" ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1]))[\"env\"]; assert \"ANTHROPIC_MODEL\" in d[\"set\"]" "$H/out"'
+
 echo "a model file this user cannot read: the switch and its plan agree (xreview PR 17 r1 #3)"
 if [ "$(id -u)" -ne 0 ]; then
   fresh_home; run direct; chmod 000 "$H/.config/claude-code/model"

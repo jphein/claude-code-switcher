@@ -166,10 +166,14 @@ _set_model() {
   # model file's path is replaced, never written through
   # An INT or TERM between the mktemp and the rename removes the temp file (xreview PR 17 r1 #2). A real run sets no
   # other INT/TERM trap, so these are cleared after; a dry run keeps its own (its sandbox goes on exit, temp file too).
+  # The name is chosen before the file exists (xreview PR 17 r2 #1: with mktemp, a signal between its create and the
+  # assignment left a file the trap could not name). noclobber makes the create exclusive (O_EXCL): a name already
+  # taken fails the write, never reuses that file.
   local ok=0
+  tmp="$CONFIG_DIR/.model.$$.$RANDOM$RANDOM"
   [[ $CC_DRY -eq 1 ]] || trap 'rm -f -- "$tmp"; exit 130' INT TERM
-  if mkdir -p -- "$CONFIG_DIR" && tmp=$(mktemp "$CONFIG_DIR/.model.XXXXXX") \
-     && { printf '%s\n' "$model" > "$tmp" && chmod 644 -- "$tmp" && mv -fT -- "$tmp" "$MODEL_FILE" || { rm -f -- "$tmp"; false; }; }; then
+  if mkdir -p -- "$CONFIG_DIR" && ( set -C; printf '%s\n' "$model" > "$tmp" ) \
+     && { chmod 644 -- "$tmp" && mv -fT -- "$tmp" "$MODEL_FILE" || { rm -f -- "$tmp"; false; }; }; then
     ok=1
   fi
   [[ $CC_DRY -eq 1 ]] || trap - INT TERM
@@ -206,12 +210,13 @@ _env_body() {
     echo "unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN"
     echo "unset ANTHROPIC_FOUNDRY_RESOURCE ANTHROPIC_FOUNDRY_BASE_URL ANTHROPIC_FOUNDRY_API_KEY"
     echo "unset ANTHROPIC_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL"
-    # The host's model (row 1c891223), read when env.sh is sourced, so a model command needs no env.sh rewrite. Only
-    # a model id's characters pass (the set _cc_model_id_ok writes); anything else leaves ANTHROPIC_MODEL unset.
+    # The host's model (row 1c891223), read when env.sh is sourced, so a model command needs no env.sh rewrite. The
+    # rule is _cc_model_id_ok's, exactly (xreview PR 17 r2 #2): an alphanumeric, then [A-Za-z0-9._:@/-], then at most
+    # one [1m] suffix, at most 128 in all. Anything else leaves ANTHROPIC_MODEL unset.
     printf '%s\n' '# cc-model-file-1' \
-      '_cc_m=$(head -n 1 "$HOME/.config/claude-code/model" 2>/dev/null)' \
-      'case $_cc_m in ""|[!A-Za-z0-9]*|*[!]A-Za-z0-9._:@/[-]*) ;; *) if [ ${#_cc_m} -le 128 ]; then export ANTHROPIC_MODEL="$_cc_m"; fi ;; esac' \
-      'unset _cc_m'
+      '_cc_m=$(head -n 1 "$HOME/.config/claude-code/model" 2>/dev/null); _cc_b=${_cc_m%\[1m\]}' \
+      'case $_cc_b in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._:@/-]*) ;; *) if [ ${#_cc_m} -le 128 ]; then export ANTHROPIC_MODEL="$_cc_m"; fi ;; esac' \
+      'unset _cc_m _cc_b'
     echo "unset CLAUDE_CONFIG_DIR"
     echo "unset HTTPS_PROXY HTTP_PROXY https_proxy http_proxy NODE_EXTRA_CA_CERTS"
     echo "export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1  # Let shell set title (for hostname-in-title)"
