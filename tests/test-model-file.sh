@@ -126,6 +126,18 @@ if command -v setsid >/dev/null; then
   check "TERM after the temp file exists: it was there, and is gone" '[ "$pre" -eq 1 ] && [ $rc -ne 0 ] && [ -z "$(ls -A "$H/.config/claude-code" | grep "^\.model\.")" ] && [ "$(MF)" = claude-opus-5-5 ]'
 fi
 
+echo "a write that fails after the temp file exists removes it (xreview PR 17 r3)"
+# a file-size limit of 0 makes the write itself fail (EFBIG; SIGXFSZ ignored, as an inherited disposition), after the
+# exclusive create of the empty temp file succeeded
+fresh_home; run direct
+# stderr goes through a pipe (the limit would stop a write to a file too)
+errtxt=$(HOME="$H" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 bash -c 'trap "" XFSZ; ulimit -f 0; exec bash "$1" sonnet' _ "$CC" 2>&1 > /dev/null); rc=$?
+check "exit non-zero, the old model kept, no .model.* left" '[ $rc -ne 0 ] && [ "$(MF)" = claude-opus-5-5 ] && [ -z "$(ls -A "$H/.config/claude-code" | grep "^\.model\.")" ]'
+check "it says the write failed" '[[ "$errtxt" == *"could not write the model"* ]]'
+# a name already taken: the exclusive create fails, and that file is left as it was
+fresh_home; run direct; echo KEEP > "$H/.config/claude-code/.model.taken"
+check "a temp name that exists is never reused (noclobber control)" '( set -C; : > "$H/.config/claude-code/.model.taken" ) 2>/dev/null; [ "$(cat "$H/.config/claude-code/.model.taken")" = KEEP ]'
+
 echo "the reader, cc and the dry-run plan apply one rule to brackets (xreview PR 17 r2 #2)"
 fresh_home; run direct
 for v in 'foo[2m]' 'x[1m][1m]' 'claude[1m]x' 'a]b' 'a[b' 'claude-opus-5-5[1m'; do

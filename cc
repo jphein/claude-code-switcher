@@ -172,9 +172,11 @@ _set_model() {
   local ok=0
   tmp="$CONFIG_DIR/.model.$$.$RANDOM$RANDOM"
   [[ $CC_DRY -eq 1 ]] || trap 'rm -f -- "$tmp"; exit 130' INT TERM
-  if mkdir -p -- "$CONFIG_DIR" && ( set -C; printf '%s\n' "$model" > "$tmp" ) \
-     && { chmod 644 -- "$tmp" && mv -fT -- "$tmp" "$MODEL_FILE" || { rm -f -- "$tmp"; false; }; }; then
-    ok=1
+  # Created empty first, exclusively; once it is ours, any later failure (the write itself included: ENOSPC, EFBIG)
+  # removes it (xreview PR 17 r3). A create that fails touched nothing, so nothing is removed then.
+  if mkdir -p -- "$CONFIG_DIR" && ( set -C; : > "$tmp" ); then
+    if printf '%s\n' "$model" > "$tmp" && chmod 644 -- "$tmp" && mv -fT -- "$tmp" "$MODEL_FILE"; then ok=1
+    else rm -f -- "$tmp"; fi
   fi
   [[ $CC_DRY -eq 1 ]] || trap - INT TERM
   if [[ $ok -eq 1 ]]; then
