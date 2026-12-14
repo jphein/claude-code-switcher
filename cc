@@ -175,7 +175,7 @@ _set_model() {
   # Created empty first, exclusively; once it is ours, any later failure (the write itself included: ENOSPC, EFBIG)
   # removes it (xreview PR 17 r3). A create that fails touched nothing, so nothing is removed then.
   if mkdir -p -- "$CONFIG_DIR" && ( set -C; : > "$tmp" ); then
-    if printf '%s\n' "$model" > "$tmp" && chmod 644 -- "$tmp" && mv -fT -- "$tmp" "$MODEL_FILE"; then ok=1
+    if printf '%s\n' "$model" >| "$tmp" && chmod 644 -- "$tmp" && mv -fT -- "$tmp" "$MODEL_FILE"; then ok=1
     else rm -f -- "$tmp"; fi
   fi
   [[ $CC_DRY -eq 1 ]] || trap - INT TERM

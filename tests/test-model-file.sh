@@ -138,6 +138,13 @@ check "it says the write failed" '[[ "$errtxt" == *"could not write the model"* 
 fresh_home; run direct; echo KEEP > "$H/.config/claude-code/.model.taken"
 check "a temp name that exists is never reused (noclobber control)" '( set -C; : > "$H/.config/claude-code/.model.taken" ) 2>/dev/null; [ "$(cat "$H/.config/claude-code/.model.taken")" = KEEP ]'
 
+echo "a caller's noclobber does not stop the write after the exclusive create (xreview PR 17 r4)"
+fresh_home; run direct
+HOME="$H" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 bash -C "$CC" sonnet > /dev/null 2>&1; rc=$?
+check "bash -C cc sonnet: exit 0, the model switched, no .model.* left" '[ $rc -eq 0 ] && [ "$(MF)" = claude-sonnet-5-5 ] && [ -z "$(ls -A "$H/.config/claude-code" | grep "^\.model\.")" ]'
+HOME="$H" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 SHELLOPTS=noclobber bash "$CC" haiku > /dev/null 2>&1; rc=$?
+check "exported SHELLOPTS=noclobber: the same" '[ $rc -eq 0 ] && [ "$(MF)" = claude-haiku-5-5 ]'
+
 echo "the reader, cc and the dry-run plan apply one rule to brackets (xreview PR 17 r2 #2)"
 fresh_home; run direct
 for v in 'foo[2m]' 'x[1m][1m]' 'claude[1m]x' 'a]b' 'a[b' 'claude-opus-5-5[1m'; do
