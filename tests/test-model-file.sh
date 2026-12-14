@@ -93,6 +93,49 @@ run haiku --dry-run --json
 check "plan: model from/to, files = [model]" '[ $RC -eq 0 ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"model\"][\"from\"]==\"claude-opus-5-5\" and d[\"model\"][\"to\"]!=\"claude-opus-5-5\" and d[\"files\"]==[\"model\"]" "$H/out"'
 check "nothing written" '[ "$(cd "$H" && find .config .claude -type f -exec sha256sum {} + | sort)" = "$before" ]'
 
+echo "exactly 128 characters still pass (the cap is inclusive)"
+fresh_home; id128="claude-$(printf 'x%.0s' $(seq 1 121))"; run direct
+printf '%s\n' "$id128" > "$H/.config/claude-code/model"
+check "a 128-character id is exported" '[ ${#id128} -eq 128 ] && [ "$(sourced_dash)" = "$id128" ] && [ "$(sourced_bash)" = "$id128" ]'
+
+echo "a later model command wins over the ollama model (xreview PR 17 r1 #1)"
+fresh_home; run ollama deepseek-r1:70b; run sonnet
+check "after cc ollama X; cc sonnet, env.sh exports sonnet (dash and bash)" '[ "$(sourced_dash)" = claude-sonnet-5-5 ] && [ "$(sourced_bash)" = claude-sonnet-5-5 ]'
+check "the ollama env.sh carries no fixed ANTHROPIC_MODEL export" '! grep -q "^export ANTHROPIC_MODEL=" "$H/.config/claude-code/env.sh"'
+
+echo "an interrupted write leaves no temp file (xreview PR 17 r1 #2)"
+if command -v setsid >/dev/null; then
+  fresh_home; run direct
+  printf '#!/bin/sh\nsleep 3\nexec /bin/mv "$@"\n' > "$H/bin/mv"; chmod +x "$H/bin/mv"   # a pause before the rename
+  HOME="$H" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 setsid bash "$CC" sonnet > /dev/null 2>&1 &
+  pid=$!; sleep 1; kill -TERM -- "-$pid" 2>/dev/null; wait "$pid"; rc=$?
+  rm -f "$H/bin/mv"
+  check "TERM mid-write: non-zero exit, no .model.* left, the old model kept" '[ $rc -ne 0 ] && [ -z "$(ls -A "$H/.config/claude-code" | grep "^\.model\.")" ] && [ "$(MF)" = claude-opus-5-5 ]'
+else
+  echo "  SKIP  setsid is needed to signal the run's process group"
+fi
+
+echo "a model file this user cannot read: the switch and its plan agree (xreview PR 17 r1 #3)"
+if [ "$(id -u)" -ne 0 ]; then
+  fresh_home; run direct; chmod 000 "$H/.config/claude-code/model"
+  run haiku --dry-run --json
+  check "the dry run plans it: exit 0, files = [model]" '[ $RC -eq 0 ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"files\"]==[\"model\"]" "$H/out"'
+  run teamclaude --dry-run --json   # the stub's cache pins no model, so the switch leaves the model file alone
+  check "a dry run that leaves the model alone does not list it" '[ $RC -eq 0 ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert \"model\" not in d[\"files\"] and d[\"files\"]" "$H/out"'
+  run haiku
+  check "the real switch replaces it (control)" '[ $RC -eq 0 ] && [ "$(MF)" = claude-haiku-5-5 ]'
+else
+  echo "  SKIP  the unreadable-file case needs an unprivileged user"
+fi
+
+echo "the dry-run plan names ANTHROPIC_MODEL (xreview PR 17 r1 #4)"
+fresh_home; run direct; run sonnet --dry-run --json
+check "a model switch: ANTHROPIC_MODEL changed and set" '[ $RC -eq 0 ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1]))[\"env\"]; assert \"ANTHROPIC_MODEL\" in d[\"changed\"] and \"ANTHROPIC_MODEL\" in d[\"set\"] and \"ANTHROPIC_MODEL\" not in d[\"unset\"]" "$H/out"'
+check "the model value itself is not printed" '! grep -q claude-sonnet-5-5\" "$H/out" || python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"model\"][\"to\"]==\"claude-sonnet-5-5\"" "$H/out"'
+printf 'unset ANTHROPIC_MODEL\nexport CLAUDE_CODE_USE_BEDROCK=1\n' > "$H/.config/claude-code/env.sh"
+run direct --dry-run --json
+check "refreshing an old env.sh: ANTHROPIC_MODEL set" '[ $RC -eq 0 ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1]))[\"env\"]; assert \"ANTHROPIC_MODEL\" in d[\"set\"]" "$H/out"'
+
 echo ""
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

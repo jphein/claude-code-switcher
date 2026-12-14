@@ -384,7 +384,7 @@ fresh_home; printf 'export OLLAMA_URL="http://localhost:11434"\n' > "$H/.config/
 before=$(snap); run --dry-run ollama mymodel --json
 check "dry run: exit 0, nothing written" '[ $RC -eq 0 ] && [ "$(snap)" = "$before" ]'
 run ollama mymodel --json
-check "real run: ollama.env and env.sh name the model" '[ $RC -eq 0 ] && grep -qx "export OLLAMA_MODEL=\"mymodel\"" "$H/.config/claude-code/ollama.env" && grep -qx "export ANTHROPIC_MODEL=mymodel" "$H/.config/claude-code/env.sh"'
+check "real run: ollama.env and the model file name the model" '[ $RC -eq 0 ] && grep -qx "export OLLAMA_MODEL=\"mymodel\"" "$H/.config/claude-code/ollama.env" && [ "$(head -n 1 "$H/.config/claude-code/model")" = mymodel ]'
 
 echo "a credential in the ollama URL is never printed (xreview #15 r3 #5)"
 fresh_home; printf 'export OLLAMA_URL="http://u:PWSECRET_x@gpu0:11434/v1?token=QSECRET_y"\n' > "$H/.config/claude-code/ollama.env"
@@ -421,7 +421,7 @@ check "a scheme-less URL with a // in its path: no secret printed (xreview #15 r
 echo "an ollama.env with no final newline keeps its lines apart (xreview #15 r4 #2)"
 fresh_home; printf 'export OLLAMA_URL="http://gpu0:11434"' > "$H/.config/claude-code/ollama.env"
 run ollama mymodel --json
-check "both lines whole, the model used" '[ $RC -eq 0 ] && grep -qx "export OLLAMA_URL=\"http://gpu0:11434\"" "$H/.config/claude-code/ollama.env" && grep -qx "export OLLAMA_MODEL=\"mymodel\"" "$H/.config/claude-code/ollama.env" && grep -qx "export ANTHROPIC_MODEL=mymodel" "$H/.config/claude-code/env.sh"'
+check "both lines whole, the model used" '[ $RC -eq 0 ] && grep -qx "export OLLAMA_URL=\"http://gpu0:11434\"" "$H/.config/claude-code/ollama.env" && grep -qx "export OLLAMA_MODEL=\"mymodel\"" "$H/.config/claude-code/ollama.env" && [ "$(head -n 1 "$H/.config/claude-code/model")" = mymodel ]'
 
 echo "an unreadable ollama.env fails the switch (xreview #15 r4 #3)"
 if [ "$(id -u)" -ne 0 ]; then
