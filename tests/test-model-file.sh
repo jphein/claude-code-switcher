@@ -142,8 +142,10 @@ echo "a caller's noclobber does not stop the write after the exclusive create (x
 fresh_home; run direct
 HOME="$H" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 bash -C "$CC" sonnet > /dev/null 2>&1; rc=$?
 check "bash -C cc sonnet: exit 0, the model switched, no .model.* left" '[ $rc -eq 0 ] && [ "$(MF)" = claude-sonnet-5-5 ] && [ -z "$(ls -A "$H/.config/claude-code" | grep "^\.model\.")" ]'
-HOME="$H" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 SHELLOPTS=noclobber bash "$CC" haiku > /dev/null 2>&1; rc=$?
-check "exported SHELLOPTS=noclobber: the same" '[ $rc -eq 0 ] && [ "$(MF)" = claude-haiku-5-5 ]'
+# bash keeps SHELLOPTS readonly, so the assignment is made by env (xreview PR 17 r5); the control proves it took
+ctl=$(env SHELLOPTS=noclobber bash -c 'case $- in *C*) echo on ;; *) echo off ;; esac')
+env HOME="$H" PATH="$H/bin:/usr/bin:/bin" CC_AUTO_SOURCE=1 SHELLOPTS=noclobber bash "$CC" haiku > /dev/null 2>&1; rc=$?
+check "exported SHELLOPTS=noclobber (control: the child has noclobber on): the same" '[ "$ctl" = on ] && [ $rc -eq 0 ] && [ "$(MF)" = claude-haiku-5-5 ]'
 
 echo "the reader, cc and the dry-run plan apply one rule to brackets (xreview PR 17 r2 #2)"
 fresh_home; run direct
