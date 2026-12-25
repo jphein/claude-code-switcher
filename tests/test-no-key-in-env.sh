@@ -153,6 +153,17 @@ grep -qx "export NO_PROXY='${FLEET_NP}'" "$(last_env)" \
   && ok "NO_PROXY: every fleet entry kept (bare LAN names, .local); a key-length token and a non-hostname dropped" \
   || bad "NO_PROXY fleet entries ($(grep NO_PROXY= "$(last_env)"))"
 rm -rf "$LAST_HOME"
+# row 81431e0 (2026-12-25): a LAN name under the .lan suffix (familiar.lan) went through the forwarder, which answered
+# a 502/404 that looked like the target's own. A leading-dot suffix from policy (.lan, like .local) is kept, in the
+# CLI path and the cached path both; a bare `lan` label is kept too.
+for how in cli cached; do
+  run_case "mitm, NO_PROXY with the .lan suffix ($how)" --mitm "" "$how" "export NO_PROXY='localhost,127.0.0.1,::1,.lan,lan,.local'"
+  grep -qx "export NO_PROXY='localhost,127.0.0.1,::1,.lan,lan,.local'" "$(last_env)" \
+    && grep -qx "export no_proxy='localhost,127.0.0.1,::1,.lan,lan,.local'" "$(last_env)" \
+    && ok "NO_PROXY ($how): the .lan suffix kept, both spellings of the variable" \
+    || bad "NO_PROXY ($how) .lan suffix ($(grep -i no_proxy= "$(last_env)" | tr '\n' ' '))"
+  rm -rf "$LAST_HOME"
+done
 # xreview 13 r1: a key inside a dotted name (its label fits DNS's 63) and universal CIDRs. Every label is cut at 32
 # characters, an IPv4 entry needs octets <= 255 and a prefix of 8..32. Both the CLI path and the cached path, and the
 # rewritten cache too.
