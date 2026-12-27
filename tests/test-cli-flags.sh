@@ -242,10 +242,11 @@ if [ "$(id -u)" -ne 0 ]; then
   run direct --dry-run --json
   check "the dry run on it: exit 1, no plan" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
   # an env.sh another user owns, mode 666: the write works but the real switch's chmod 600 cannot (xreview #15 r15 #1).
-  # Needs a file owned by someone else: tests/lib/foreign-owner.sh tries the shared test tool, then sudo, then skips.
+  # Needs a root-owned file others can write: only plain sudo makes one (tests/lib/foreign-owner.sh; the shared test tool
+  # gives no group or other write), else the case skips.
   . "$here/tests/lib/foreign-owner.sh"
   fresh_home
-  if foreign_owner_root_666 "$H/.config/claude-code/env.sh"; then
+  if foreign_owner_root 666 "$H/.config/claude-code/env.sh"; then
     echo "  (foreign owner via $FOREIGN_OWNER_VIA)"
     run direct --json
     check "real run on someone else's 666 env.sh: exit 1 (control)" '[ $RC -eq 1 ]'
@@ -256,6 +257,21 @@ if [ "$(id -u)" -ne 0 ]; then
     rm -f "$H/.config/claude-code/env.sh"
   else
     echo "  SKIP  the foreign-owner env.sh case: $FOREIGN_OWNER_WHY"
+  fi
+  # an env.sh root owns, mode 644: this user can neither write it nor chmod it. The shared test tool makes this one (the
+  # file's directory must be the caller's and private: mkdir under umask 002 leaves it 775), then plain sudo, else a skip.
+  fresh_home; chmod go-w "$H/.config/claude-code"
+  if foreign_owner_root 644 "$H/.config/claude-code/env.sh"; then
+    echo "  (foreign owner 644 via $FOREIGN_OWNER_VIA)"
+    run direct --json
+    check "real run on someone else's 644 env.sh: exit 1" '[ $RC -eq 1 ]'
+    run direct --dry-run --json
+    check "the dry run on someone else's 644 env.sh: exit 1, no plan" '[ $RC -eq 1 ] && [ ! -s "$H/out" ]'
+    run sonnet --dry-run --json
+    check "a switch that leaves the 644 env.sh alone still plans" '[ $RC -eq 0 ] && valid_json'
+    rm -f "$H/.config/claude-code/env.sh"
+  else
+    echo "  SKIP  the foreign-owner 644 env.sh case: $FOREIGN_OWNER_WHY"
   fi
   # a config dir this user cannot add files to: the real switch cannot create ollama.env, so the plan cannot either
   fresh_home; chmod 500 "$H/.config/claude-code"
