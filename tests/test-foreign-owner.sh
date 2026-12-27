@@ -91,6 +91,20 @@ case "$out" in "rc=1 why="?*) [ ! -s "$T/sudo.log" ] && ok "a relative path is r
 grep -q '\. "\$here/tests/lib/foreign-owner.sh"' "$here/tests/test-cli-flags.sh" && grep -q 'foreign_owner_root 644 ' "$here/tests/test-cli-flags.sh" \
   && grep -q 'foreign_owner_root 666 ' "$here/tests/test-cli-flags.sh" \
   && ok "test-cli-flags.sh uses the helper for both foreign-owner cases (644 through the tool, 666 through sudo)" || bad "test-cli-flags.sh does not use the helper for both cases"
+# foreign_owner_dir VAR: the shared tool takes only files in the caller's runtime dir (dreamteam#769 r3), so the 644 case's
+# HOME sits in a fresh private dir there; no runtime dir, and the case is skipped with the reason
+mkdir -m 700 "$T/rt"
+out=$(XDG_RUNTIME_DIR="$T/rt" bash -c '. "$1"; foreign_owner_dir RB; rc=$?; echo "rc=$rc dir=$RB why=$FOREIGN_OWNER_WHY"' _ "$LIB")
+d=${out#*dir=}; d=${d%% why=*}
+case "$out" in "rc=0 dir=$T/rt/"*" why=") [ -d "$d" ] && [ "$(stat -c '%u %a' "$d")" = "$(id -u) 700" ] && ok "foreign_owner_dir: a fresh 0700 dir of this user's in XDG_RUNTIME_DIR" || bad "foreign_owner_dir dir: $out" ;;
+  *) bad "foreign_owner_dir: $out" ;; esac
+out=$(XDG_RUNTIME_DIR="$T/none" bash -c '. "$1"; foreign_owner_dir RB; echo "rc=$? dir=$RB why=$FOREIGN_OWNER_WHY"' _ "$LIB" 2>&1)
+case "$out" in "rc=1 dir= why=no runtime dir $T/none"*) [ ! -e "$T/none" ] && ok "foreign_owner_dir: a missing runtime dir is no dir (1), with the reason, and it is not made" || bad "made $T/none" ;;
+  *) bad "foreign_owner_dir missing: $out" ;; esac
+chmod 750 "$T/rt"; out=$(XDG_RUNTIME_DIR="$T/rt" bash -c '. "$1"; foreign_owner_dir RB; echo "rc=$? why=$FOREIGN_OWNER_WHY"' _ "$LIB" 2>&1); chmod 700 "$T/rt"
+case "$out" in "rc=1 why="*"not this user's private"*) ok "foreign_owner_dir: a runtime dir others can enter is no dir (1)" ;; *) bad "foreign_owner_dir 750: $out" ;; esac
+grep -q 'foreign_owner_dir ' "$here/tests/test-cli-flags.sh" && grep -qE 'fresh_home "\$[A-Za-z_]+"' "$here/tests/test-cli-flags.sh" \
+  && ok "test-cli-flags.sh puts the 644 case's HOME in a dir from foreign_owner_dir" || bad "test-cli-flags.sh does not use foreign_owner_dir"
 n=$(grep -H 'sudo -n true' "$here"/tests/*.sh "$here"/tests/lib/*.sh 2>/dev/null | grep -v '/test-foreign-owner\.sh:' | grep -vE '^[^:]*: *#' | wc -l)   # comments may name it
 [ "$n" = 0 ] && ok "no suite gates on sudo -n true" || bad "$n suite(s) still gate on sudo -n true"
 
