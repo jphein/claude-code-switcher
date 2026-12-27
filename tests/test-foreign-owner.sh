@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# tests/lib/foreign-owner.sh: how a suite gets a file owned by another user (root, mode 666) without asking for blanket sudo.
-# Order: the shared test tool's chown-test verb (one exact sudoers entry), then plain sudo chown/chmod, then a skip with
-# the reason. Neither route is trusted on its word: the helper checks the file's owner and mode afterwards. There is no
+# tests/lib/foreign-owner.sh: how a suite gets a file owned by another user (root, with a mode it names) without asking
+# for blanket sudo. Order: the shared test tool's chown-test verb (one exact sudoers entry), for modes 644 and 600 only,
+# then plain sudo chown/chmod, then a skip with the reason. The tool gives no group or other write: with
+# fs.protected_hardlinks=1 no one else can then link the root-owned file, so a root-owned 666 file only comes from plain
+# sudo. Neither route is trusted on its word: the helper checks the file's owner and mode afterwards. There is no
 # `sudo -n true` canary: a policy that allows `true` but not chown made the old canary run the case and fail it.
 # Runs with a stub sudo and a stub stat in PATH; needs no root and no sudo.
 set -uo pipefail
@@ -23,12 +25,13 @@ printf '%s\n' "\$*" >> "$T/sudo.log"
 shift
 key() { printf '%s' "\$1" | tr / _; }
 case "\$(cat "$T/mode")" in
-  tool)  [ "\$1" = "$T/tool" ] && [ "\$2" = chown-test ] && [ "\$3" = root ] && [ "\$5" = --mode ] && [ "\$6" = 666 ] || exit 1
-         echo "0 666" > "$T/state/\$(key "\$4")"; exit 0 ;;
+  tool)  [ "\$1" = "$T/tool" ] && [ "\$2" = chown-test ] && [ "\$3" = root ] && [ "\$5" = --mode ] || exit 1
+         case "\$6" in 644|600) ;; *) exit 2 ;; esac   # the tool gives no group or other write
+         echo "0 \$6" > "$T/state/\$(key "\$4")"; exit 0 ;;
   sudo)  [ "\$1" = "$T/tool" ] && exit 1
          case "\$1" in
            chown) [ "\$2" = root ] || exit 1; o=\$(cat "$T/state/\$(key "\$3")" 2>/dev/null || echo "1000 600"); echo "0 \${o#* }" > "$T/state/\$(key "\$3")" ;;
-           chmod) [ "\$2" = 666 ] || exit 1; o=\$(cat "$T/state/\$(key "\$3")" 2>/dev/null || echo "1000 600"); echo "\${o% *} 666" > "$T/state/\$(key "\$3")" ;;
+           chmod) case "\$2" in 644|600|666) ;; *) exit 1 ;; esac; o=\$(cat "$T/state/\$(key "\$3")" 2>/dev/null || echo "1000 600"); echo "\${o% *} \$2" > "$T/state/\$(key "\$3")" ;;
            *) exit 1 ;;
          esac ;;
   liar)  exit 0 ;;   # every command "succeeds" and changes nothing
@@ -41,42 +44,53 @@ cat > "$T/bin/stat" <<EOF
 # stat -c '%u %a' -- PATH
 for a; do p=\$a; done
 s="$T/state/\$(printf '%s' "\$p" | tr / _)"
-if [ -f "\$s" ]; then cat "\$s"; else echo "\$(id -u) 600"; fi
+if [ -f "\$s" ]; then cat "\$s"; else echo "\$(id -u) 640"; fi
 EOF
 chmod 755 "$T/bin/sudo" "$T/bin/stat"
 : > "$T/tool"; chmod 755 "$T/tool"
 
-# try MODE: a fresh file, then foreign_owner_root_666 on it in a subshell with the stubs first in PATH
+# try ROUTE WANT: a fresh file, then foreign_owner_root WANT on it in a subshell with the stubs first in PATH
 try() {
   echo "$1" > "$T/mode"; : > "$T/sudo.log"; rm -f "$T/state/"*
-  F="$T/f.$1"; : > "$F"
-  out=$(PATH="$T/bin:$PATH" FOREIGN_OWNER_TOOL="$T/tool" bash -c '. "$1"; foreign_owner_root_666 "$2"; rc=$?; echo "rc=$rc via=$FOREIGN_OWNER_VIA why=$FOREIGN_OWNER_WHY"' _ "$LIB" "$F")
+  F="$T/f.$1.$2"; : > "$F"
+  out=$(PATH="$T/bin:$PATH" FOREIGN_OWNER_TOOL="$T/tool" bash -c '. "$1"; foreign_owner_root "$3" "$2"; rc=$?; echo "rc=$rc via=$FOREIGN_OWNER_VIA why=$FOREIGN_OWNER_WHY"' _ "$LIB" "$F" "$2")
 }
 
-try tool
-[ "$out" = "rc=0 via=tool why=" ] && [ "$(head -n 1 "$T/sudo.log")" = "-n $T/tool chown-test root $F --mode 666" ] && [ "$(wc -l < "$T/sudo.log")" = 1 ] \
-  && ok "the tool route comes first: one sudo call, the tool's chown-test root PATH --mode 666" || bad "tool route: $out / $(tr '\n' '|' < "$T/sudo.log")"
-try sudo
-[ "$out" = "rc=0 via=sudo why=" ] && [ "$(sed -n 2p "$T/sudo.log")" = "-n chown root $F" ] && [ "$(sed -n 3p "$T/sudo.log")" = "-n chmod 666 $F" ] \
-  && ok "the tool refused: plain sudo chown root, then chmod 666" || bad "sudo route: $out / $(tr '\n' '|' < "$T/sudo.log")"
-try liar
+for m in 644 600; do
+  try tool $m
+  [ "$out" = "rc=0 via=tool why=" ] && [ "$(head -n 1 "$T/sudo.log")" = "-n $T/tool chown-test root $F --mode $m" ] && [ "$(wc -l < "$T/sudo.log")" = 1 ] \
+    && ok "mode $m: the tool route comes first: one sudo call, the tool's chown-test root PATH --mode $m" || bad "tool route $m: $out / $(tr '\n' '|' < "$T/sudo.log")"
+done
+try sudo 666
+[ "$out" = "rc=0 via=sudo why=" ] && ! grep -q chown-test "$T/sudo.log" && [ "$(sed -n 1p "$T/sudo.log")" = "-n chown root $F" ] && [ "$(sed -n 2p "$T/sudo.log")" = "-n chmod 666 $F" ] \
+  && ok "mode 666 never asks the tool (it gives no group or other write): plain sudo chown root, then chmod 666" || bad "666: $out / $(tr '\n' '|' < "$T/sudo.log")"
+try tool 666
+case "$out" in "rc=1 via= why="?*) ! grep -q chown-test "$T/sudo.log" && ok "mode 666 where only the tool would answer: a skip with a reason, the tool never asked" || bad "666 asked the tool" ;; *) bad "666 with the tool only: $out" ;; esac
+try sudo 644
+[ "$out" = "rc=0 via=sudo why=" ] && [ "$(sed -n 2p "$T/sudo.log")" = "-n chown root $F" ] && [ "$(sed -n 3p "$T/sudo.log")" = "-n chmod 644 $F" ] \
+  && ok "mode 644, the tool refused: plain sudo chown root, then chmod 644" || bad "sudo route 644: $out / $(tr '\n' '|' < "$T/sudo.log")"
+try liar 644
 case "$out" in "rc=1 via= why="*owner*) ok "a route that says yes but changes nothing is not believed: the owner and mode are checked" ;; *) bad "liar: $out" ;; esac
-try true-only
+try true-only 644
 case "$out" in "rc=1 via= why="?*) ok "sudo that allows only true: the case skips with a reason (no canary to fool)" ;; *) bad "true-only: $out" ;; esac
 grep -qx -- '-n true' "$T/sudo.log" && bad "the helper ran sudo -n true" || ok "the helper never runs sudo -n true"
-try none
+try none 644
 case "$out" in "rc=1 via= why="?*) ok "no route: rc 1 and a reason to print" ;; *) bad "none: $out" ;; esac
+echo tool > "$T/mode"; : > "$T/sudo.log"; F3="$T/f.badmode"; : > "$F3"
+out=$(PATH="$T/bin:$PATH" FOREIGN_OWNER_TOOL="$T/tool" bash -c '. "$1"; foreign_owner_root 777 "$2"; echo "rc=$? why=$FOREIGN_OWNER_WHY"' _ "$LIB" "$F3")
+case "$out" in "rc=1 why="?*) [ ! -s "$T/sudo.log" ] && ok "a mode other than 644, 600 or 666 is refused before any sudo call" || bad "mode 777 reached sudo" ;; *) bad "mode 777: $out" ;; esac
 F2="$T/f.unset"; : > "$F2"; echo none > "$T/mode"; : > "$T/sudo.log"
-out=$(PATH="$T/bin:$PATH" bash -c 'unset FOREIGN_OWNER_TOOL; . "$1"; foreign_owner_root_666 "$2"; echo "rc=$?"' _ "$LIB" "$F2")
-grep -q -- "-n /usr/local/sbin/test-foreign-uid chown-test root $F2 --mode 666" "$T/sudo.log" \
+out=$(PATH="$T/bin:$PATH" bash -c 'unset FOREIGN_OWNER_TOOL; . "$1"; foreign_owner_root 644 "$2"; echo "rc=$?"' _ "$LIB" "$F2")
+grep -q -- "-n /usr/local/sbin/test-foreign-uid chown-test root $F2 --mode 644" "$T/sudo.log" \
   && ok "the default tool is the installed /usr/local/sbin/test-foreign-uid" || bad "default tool: $(tr '\n' '|' < "$T/sudo.log")"
 echo tool > "$T/mode"; : > "$T/sudo.log"
-out=$(PATH="$T/bin:$PATH" FOREIGN_OWNER_TOOL="$T/tool" bash -c '. "$1"; foreign_owner_root_666 relative/f; echo "rc=$? why=$FOREIGN_OWNER_WHY"' _ "$LIB")
+out=$(PATH="$T/bin:$PATH" FOREIGN_OWNER_TOOL="$T/tool" bash -c '. "$1"; foreign_owner_root 644 relative/f; echo "rc=$? why=$FOREIGN_OWNER_WHY"' _ "$LIB")
 case "$out" in "rc=1 why="?*) [ ! -s "$T/sudo.log" ] && ok "a relative path is refused before any sudo call" || bad "relative path reached sudo" ;; *) bad "relative: $out" ;; esac
 
 # the suites use it, and no suite keeps the old canary
-grep -q '\. "\$here/tests/lib/foreign-owner.sh"' "$here/tests/test-cli-flags.sh" && grep -q 'foreign_owner_root_666' "$here/tests/test-cli-flags.sh" \
-  && ok "test-cli-flags.sh uses the helper for its foreign-owner case" || bad "test-cli-flags.sh does not use the helper"
+grep -q '\. "\$here/tests/lib/foreign-owner.sh"' "$here/tests/test-cli-flags.sh" && grep -q 'foreign_owner_root 644 ' "$here/tests/test-cli-flags.sh" \
+  && grep -q 'foreign_owner_root 666 ' "$here/tests/test-cli-flags.sh" \
+  && ok "test-cli-flags.sh uses the helper for both foreign-owner cases (644 through the tool, 666 through sudo)" || bad "test-cli-flags.sh does not use the helper for both cases"
 n=$(grep -H 'sudo -n true' "$here"/tests/*.sh "$here"/tests/lib/*.sh 2>/dev/null | grep -v '/test-foreign-owner\.sh:' | grep -vE '^[^:]*: *#' | wc -l)   # comments may name it
 [ "$n" = 0 ] && ok "no suite gates on sudo -n true" || bad "$n suite(s) still gate on sudo -n true"
 
