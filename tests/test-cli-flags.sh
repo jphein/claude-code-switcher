@@ -15,9 +15,9 @@ roots=()
 cleanup() { for r in "${roots[@]}"; do rm -rf "$r"; done; }
 trap cleanup EXIT
 
-# fresh_home: a HOME on bedrock with a direct.env that holds a (fake) key and a teamclaude stub
+# fresh_home [BASE]: a HOME (in BASE, else TMPDIR) on bedrock with a direct.env that holds a (fake) key and a teamclaude stub
 fresh_home() {
-  H=$(mktemp -d "${TMPDIR:-/var/tmp}/cc-flags.XXXXXX"); roots+=("$H")
+  H=$(mktemp -d "${1:-${TMPDIR:-/var/tmp}}/cc-flags.XXXXXX"); roots+=("$H")
   mkdir -p "$H/.config/claude-code/accounts/team2" "$H/.claude" "$H/bin"
   echo '{"model": "claude-opus-5-5", "theme": "dark"}' > "$H/.claude/settings.json"
   echo bedrock > "$H/.config/claude-code/active-backend"
@@ -259,9 +259,10 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "  SKIP  the foreign-owner env.sh case: $FOREIGN_OWNER_WHY"
   fi
   # an env.sh root owns, mode 644: this user can neither write it nor chmod it. The shared test tool makes this one (the
-  # file's directory must be the caller's and private: mkdir under umask 002 leaves it 775), then plain sudo, else a skip.
-  fresh_home; chmod go-w "$H/.config/claude-code"
-  if foreign_owner_root 644 "$H/.config/claude-code/env.sh"; then
+  # file must sit in the caller's runtime dir, so this HOME is in a dir from foreign_owner_dir, and its directory must be
+  # the caller's and private: mkdir under umask 002 leaves it 775), then plain sudo, else a skip.
+  RB=""; foreign_owner_dir RB && { roots+=("$RB"); fresh_home "$RB"; chmod go-w "$H/.config/claude-code"; }
+  if [ -n "$RB" ] && foreign_owner_root 644 "$H/.config/claude-code/env.sh"; then
     echo "  (foreign owner 644 via $FOREIGN_OWNER_VIA)"
     run direct --json
     check "real run on someone else's 644 env.sh: exit 1" '[ $RC -eq 1 ]'

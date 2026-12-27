@@ -2,11 +2,14 @@
 #   foreign_owner_root MODE PATH -> 0 when PATH is now owned by root with MODE (644, 600 or 666); FOREIGN_OWNER_VIA = tool | sudo
 #                                -> 1 otherwise; FOREIGN_OWNER_WHY says why, for the suite's SKIP line
 #   foreign_owner_root_666 PATH  -> foreign_owner_root 666 PATH
+#   foreign_owner_dir VAR        -> 0 and VAR = a fresh 0700 dir of this user's in ${XDG_RUNTIME_DIR:-/run/user/<uid>};
+#                                -> 1 otherwise, FOREIGN_OWNER_WHY says why. A file for the tool route sits in one.
 # Routes, in order:
 #   1. the shared test tool (dreamteam scripts/test-foreign-uid, one exact sudoers entry), for MODE 644 or 600 only:
 #      sudo -n $FOREIGN_OWNER_TOOL chown-test root PATH --mode MODE
 #      (it changes only the caller's own regular file, with one link, in a directory of the caller's that no one else
-#      can write, under /tmp, /var/tmp, /run/user/<uid> or ~/.cache; it gives no group or other write, since with
+#      can write, inside the caller's runtime dir /run/user/<uid> and on its filesystem, so a link or rename the caller
+#      makes for the root-owned file stays there: foreign_owner_dir makes such a dir; it gives no group or other write, since with
 #      fs.protected_hardlinks=1 anyone may link a file they can read and write, so a root-owned 666 file never comes
 #      from it)
 #   2. plain sudo -n chown root PATH, then sudo -n chmod MODE PATH, where sudo still allows them
@@ -36,3 +39,12 @@ foreign_owner_root() {
 }
 
 foreign_owner_root_666() { foreign_owner_root 666 "$1"; }
+
+foreign_owner_dir() {
+  local rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" d
+  FOREIGN_OWNER_WHY=""; printf -v "$1" '%s' ""
+  if [ ! -d "$rt" ] || [ -L "$rt" ]; then FOREIGN_OWNER_WHY="no runtime dir $rt (the shared tool takes files only there)"; return 1; fi
+  if [ ! -O "$rt" ] || [ "$(stat -c %a -- "$rt")" != 700 ]; then FOREIGN_OWNER_WHY="the runtime dir $rt is not this user's private (0700) dir"; return 1; fi
+  d=$(mktemp -d "$rt/foreign-owner.XXXXXX") || { FOREIGN_OWNER_WHY="no dir made in $rt"; return 1; }
+  printf -v "$1" '%s' "$d"
+}
