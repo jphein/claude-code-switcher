@@ -11,6 +11,7 @@ CLI tool for switching Claude Code between API providers, model tiers, and Teams
 - `tests/test-no-key-in-env.sh` — `cc teamclaude` never writes a proxy client key or URL userinfo into env.sh; the host's loopback forwarder (127.0.0.1:3456) holds the key. Runs in a throwaway HOME.
 - `tests/test-model-file.sh` — the per-host model file: model commands never touch settings.json; env.sh exports only a model id's characters (hostile contents stay unset and never run, in dash and bash); links replaced, never written through; an old env.sh is named, not rewritten. Throwaway HOME.
 - `tests/test-cli-flags.sh` — `--json` (one object on stdout, text on stderr) and `--dry-run` (a sandboxed switch reported by variable name, nothing written outside the sandbox, the direct.env key never printed). Runs in a throwaway HOME.
+- `tests/test-foreign-owner.sh` — `tests/lib/foreign-owner.sh`, the way a suite gets a root-owned 666 file: the shared test tool's `chown-test` (one exact sudoers entry), then plain sudo, then a skip with the reason; owner and mode are read back, and no suite gates on a `sudo -n true` canary. Stub sudo and stat; no root.
 - `cc-api-test` — Original curl-based API test (superseded by `cc scan`). Paid: needs `--paid`, like `cc check`/`cc scan`/`cc-scan`.
 - `install.sh` — Adds project dir to PATH.
 

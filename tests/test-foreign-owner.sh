@@ -77,7 +77,7 @@ case "$out" in "rc=1 why="?*) [ ! -s "$T/sudo.log" ] && ok "a relative path is r
 # the suites use it, and no suite keeps the old canary
 grep -q '\. "\$here/tests/lib/foreign-owner.sh"' "$here/tests/test-cli-flags.sh" && grep -q 'foreign_owner_root_666' "$here/tests/test-cli-flags.sh" \
   && ok "test-cli-flags.sh uses the helper for its foreign-owner case" || bad "test-cli-flags.sh does not use the helper"
-n=$(grep -l 'sudo -n true' "$here"/tests/*.sh "$here"/tests/lib/*.sh 2>/dev/null | grep -v '/test-foreign-owner\.sh$' | wc -l)
+n=$(grep -H 'sudo -n true' "$here"/tests/*.sh "$here"/tests/lib/*.sh 2>/dev/null | grep -v '/test-foreign-owner\.sh:' | grep -vE '^[^:]*: *#' | wc -l)   # comments may name it
 [ "$n" = 0 ] && ok "no suite gates on sudo -n true" || bad "$n suite(s) still gate on sudo -n true"
 
 echo
