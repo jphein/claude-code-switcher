@@ -642,15 +642,15 @@ _setup_bedrock() {
   read -p "  Region [us-west-1]: " aws_region
   aws_region="${aws_region:-us-west-1}"
 
-  mkdir -p ~/.aws
-  cat > ~/.aws/credentials <<EOF
+  mkdir -p ~/.aws || { echo "  ✗ cannot make ~/.aws"; return 1; }
+  cat > ~/.aws/credentials <<EOF || { echo "  ✗ cannot write ~/.aws/credentials"; return 1; }
 [default]
 aws_access_key_id = ${aws_key}
 aws_secret_access_key = ${aws_secret}
 EOF
-  chmod 600 ~/.aws/credentials
+  chmod 600 ~/.aws/credentials || { echo "  ✗ cannot make ~/.aws/credentials owner-only"; return 1; }
 
-  cat > ~/.aws/config <<EOF
+  cat > ~/.aws/config <<EOF || { echo "  ✗ cannot write ~/.aws/config"; return 1; }
 [default]
 region = ${aws_region}
 output = json
@@ -662,6 +662,7 @@ EOF
   echo ""
   echo "  Run 'cc bedrock' to switch to Bedrock provider"
   echo ""
+  return 0
 }
 
 _setup_vertex() {
@@ -676,11 +677,12 @@ _setup_vertex() {
   fi
 
   echo "  Opening browser for Google Cloud authentication..."
-  "$GCLOUD" auth login
+  "$GCLOUD" auth login || { echo "  ✗ gcloud auth login failed"; return 1; }
 
   echo ""
   read -p "  GCP Project ID: " gcp_project
-  "$GCLOUD" config set project "$gcp_project"
+  [[ -n "$gcp_project" ]] || { echo "  ✗ no project ID given; nothing set"; return 1; }
+  "$GCLOUD" config set project "$gcp_project" || { echo "  ✗ gcloud config set project ${gcp_project} failed"; return 1; }
 
   echo ""
   echo "  ✓ Authenticated with Google Cloud"
@@ -688,6 +690,7 @@ _setup_vertex() {
   echo ""
   echo "  Run 'cc vertex' to switch to Vertex AI provider"
   echo ""
+  return 0
 }
 
 _setup_foundry() {
@@ -700,6 +703,7 @@ _setup_foundry() {
   echo "  Option B: Full URL (e.g. https://my-resource.services.ai.azure.com/...)"
   echo ""
   read -p "  Azure resource name or URL: " azure_input
+  [[ -n "$azure_input" ]] || { echo "  ✗ no resource name or URL given; ${CONFIG_DIR}/foundry.env unchanged"; return 1; }
 
   # Detect if it's a URL or a resource name
   local resource="" base_url=""
@@ -713,19 +717,22 @@ _setup_foundry() {
   echo
 
   local foundry_env="${CONFIG_DIR}/foundry.env"
+  # the group ends on true: an empty key (Azure AD auth) is a success; only the redirection failing fails it
   {
     echo "# Azure AI Foundry credentials (sourced by cc foundry)"
     [[ -n "$resource" ]] && echo "export ANTHROPIC_FOUNDRY_RESOURCE=\"${resource}\""
     [[ -n "$base_url" ]] && echo "export ANTHROPIC_FOUNDRY_BASE_URL=\"${base_url}\""
     [[ -n "$azure_key" ]] && echo "export ANTHROPIC_FOUNDRY_API_KEY=\"${azure_key}\""
-  } > "$foundry_env"
-  chmod 600 "$foundry_env"
+    true
+  } > "$foundry_env" || { echo "  ✗ cannot write ${foundry_env}"; return 1; }
+  chmod 600 "$foundry_env" || { echo "  ✗ cannot make ${foundry_env} owner-only"; return 1; }
 
   echo ""
   echo "  ✓ Azure credentials saved to ${foundry_env}"
   echo ""
   echo "  Run 'cc foundry' to switch to Azure AI Foundry"
   echo ""
+  return 0
 }
 
 _setup_direct() {
@@ -737,17 +744,19 @@ _setup_direct() {
   echo
 
   local direct_env="${CONFIG_DIR}/direct.env"
-  cat > "$direct_env" <<EOF
+  [[ -n "$api_key" ]] || { echo "  ✗ no key given; ${direct_env} unchanged"; return 1; }
+  cat > "$direct_env" <<EOF || { echo "  ✗ cannot write ${direct_env}"; return 1; }
 # Direct Anthropic API key (sourced by cc direct)
 export ANTHROPIC_API_KEY="${api_key}"
 EOF
-  chmod 600 "$direct_env"
+  chmod 600 "$direct_env" || { echo "  ✗ cannot make ${direct_env} owner-only"; return 1; }
 
   echo ""
   echo "  ✓ API key saved to ${direct_env}"
   echo ""
   echo "  Run 'cc direct' to switch to direct API"
   echo ""
+  return 0
 }
 
 _setup_teams() {
@@ -764,6 +773,7 @@ _setup_teams() {
   echo "  Run 'cc teams' to switch, then start Claude Code."
   echo "  A browser window will open for authentication."
   echo ""
+  return 0
 }
 
 _setup_ollama() {
@@ -816,7 +826,7 @@ for m in d.get('models', []):
   haiku_model="${haiku_model:-${ollama_model}}"
 
   local ollama_env="${CONFIG_DIR}/ollama.env"
-  cat > "$ollama_env" <<EOF
+  cat > "$ollama_env" <<EOF || { echo "  ✗ cannot write ${ollama_env}"; return 1; }
 # Ollama configuration (sourced by cc ollama)
 export OLLAMA_URL="${ollama_url}"
 export OLLAMA_MODEL="${ollama_model}"
@@ -824,7 +834,7 @@ export OLLAMA_OPUS_MODEL="${opus_model}"
 export OLLAMA_SONNET_MODEL="${sonnet_model}"
 export OLLAMA_HAIKU_MODEL="${haiku_model}"
 EOF
-  chmod 600 "$ollama_env"
+  chmod 600 "$ollama_env" || { echo "  ✗ cannot make ${ollama_env} owner-only"; return 1; }
 
   echo ""
   echo "  ✓ Ollama config saved to ${ollama_env}"
@@ -832,6 +842,7 @@ EOF
   echo "  Run 'cc ollama' to switch to Ollama"
   echo "  Run 'cc ollama MODEL' to switch and override the model"
   echo ""
+  return 0
 }
 
 # ── Commands ─────────────────────────────────────────────────────────────────
@@ -1213,23 +1224,23 @@ EOF
     ;;
 
   setup-bedrock)
-    _setup_bedrock
+    _setup_bedrock || _cc_failed=1
     ;;
 
   setup-vertex)
-    _setup_vertex
+    _setup_vertex || _cc_failed=1
     ;;
 
   setup-foundry)
-    _setup_foundry
+    _setup_foundry || _cc_failed=1
     ;;
 
   setup-direct)
-    _setup_direct
+    _setup_direct || _cc_failed=1
     ;;
 
   setup-teams)
-    _setup_teams
+    _setup_teams || _cc_failed=1
     ;;
   setup-teamclaude)
     echo ""
@@ -1250,14 +1261,15 @@ EOF
       echo "  ✓ teamclaude CLI found"
       echo "  Switch with: cc teamclaude  or  cc teamclaude --mitm"
     else
-      echo "  teamclaude CLI not found. Install with:"
+      echo "  ✗ teamclaude CLI not found. Install with:"
       echo "    cd ~/Projects/teamclaude && npm link"
+      _cc_failed=1
     fi
     echo ""
     ;;
 
   setup-ollama)
-    _setup_ollama
+    _setup_ollama || _cc_failed=1
     ;;
 
   setup)
@@ -1418,32 +1430,47 @@ EOF
     echo "  Each account gets its own OAuth token and usage quota."
     echo ""
     ACCOUNTS_BASE="${CONFIG_DIR}/accounts"
-    mkdir -p "$ACCOUNTS_BASE"
-    read -p "  How many accounts to set up? [6] " count
-    count="${count:-6}"
-    echo ""
-    for i in $(seq 1 "$count"); do
-      read -p "  Name for account ${i} [team${i}]: " aname
-      aname="${aname:-team${i}}"
-      acct_path="${ACCOUNTS_BASE}/${aname}"
-      if [[ -d "$acct_path" && -f "${acct_path}/.credentials.json" ]]; then
-        echo "    ✓ ${aname} already exists ($(basename "$acct_path"))"
-      else
-        mkdir -p "$acct_path"
-        echo "    Created ${acct_path}"
-        echo "    → Authenticate now? This opens a browser window."
-        read -p "    Auth ${aname}? [Y/n] " do_auth
-        if [[ ! "$do_auth" =~ ^[Nn]$ ]]; then
-          echo "    Opening browser for ${aname}..."
-          CLAUDE_CONFIG_DIR="$acct_path" claude /login 2>/dev/null || \
-            echo "    ⚠ Auth failed or claude not in PATH. Auth manually:"
-          echo "    CLAUDE_CONFIG_DIR=${acct_path} claude"
-        fi
-      fi
+    # a failure (the accounts dir, a count that is not a number, an account dir, a login) reaches the exit status;
+    # the loop still goes on to the next account, and the end says the setup is incomplete
+    if ! mkdir -p "$ACCOUNTS_BASE"; then
+      echo "  ✗ cannot make ${ACCOUNTS_BASE}"; _cc_failed=1
+    else
+      read -p "  How many accounts to set up? [6] " count
+      count="${count:-6}"
       echo ""
-    done
-    echo "  Done! Check status: cc usage"
-    echo "  Switch account:     cc account team1"
+      if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+        echo "  ✗ the account count is not a number: ${count}"; _cc_failed=1
+      else
+        for i in $(seq 1 "$count"); do
+          read -p "  Name for account ${i} [team${i}]: " aname
+          aname="${aname:-team${i}}"
+          acct_path="${ACCOUNTS_BASE}/${aname}"
+          if [[ -d "$acct_path" && -f "${acct_path}/.credentials.json" ]]; then
+            echo "    ✓ ${aname} already exists ($(basename "$acct_path"))"
+          elif ! mkdir -p "$acct_path"; then
+            echo "    ✗ cannot make ${acct_path}"; _cc_failed=1
+          else
+            echo "    Created ${acct_path}"
+            echo "    → Authenticate now? This opens a browser window."
+            read -p "    Auth ${aname}? [Y/n] " do_auth
+            if [[ ! "$do_auth" =~ ^[Nn]$ ]]; then
+              echo "    Opening browser for ${aname}..."
+              if ! CLAUDE_CONFIG_DIR="$acct_path" claude /login 2>/dev/null; then
+                echo "    ⚠ Auth failed or claude not in PATH. Auth manually:"; _cc_failed=1
+              fi
+              echo "    CLAUDE_CONFIG_DIR=${acct_path} claude"
+            fi
+          fi
+          echo ""
+        done
+      fi
+    fi
+    if [[ $_cc_failed -eq 0 ]]; then
+      echo "  Done! Check status: cc usage"
+      echo "  Switch account:     cc account team1"
+    else
+      echo "  ✗ Setup incomplete (see above)"
+    fi
     echo ""
     ;;
 
