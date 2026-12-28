@@ -51,6 +51,8 @@ echo "setup-foundry"
 fresh_home
 run setup-foundry 'my-resource\nazkey\n'
 check "resource and key given: exit 0, foundry.env written" '[ $RC -eq 0 ] && grep -q "ANTHROPIC_FOUNDRY_RESOURCE=\"my-resource\"" "$H/.config/claude-code/foundry.env"'
+run setup-foundry 'my-resource\n\n'
+check "no key (Azure AD auth): exit 0, foundry.env without a key" '[ $RC -eq 0 ] && grep -q "ANTHROPIC_FOUNDRY_RESOURCE=" "$H/.config/claude-code/foundry.env" && ! grep -q API_KEY "$H/.config/claude-code/foundry.env"'
 cp "$H/.config/claude-code/foundry.env" "$H/foundry.before"; run setup-foundry ''
 check "no resource given: exit 1, foundry.env unchanged" '[ $RC -eq 1 ] && cmp -s "$H/foundry.before" "$H/.config/claude-code/foundry.env"'
 rm -f "$H/.config/claude-code/foundry.env"; chmod 500 "$H/.config/claude-code"; run setup-foundry 'my-resource\n\n'; chmod 700 "$H/.config/claude-code"

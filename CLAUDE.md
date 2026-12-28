@@ -10,6 +10,7 @@ CLI tool for switching Claude Code between API providers, model tiers, and Teams
 - `cc-test` — Bash test suite (70 local state checks, no API calls). It writes the real `~/.config/claude-code` (including the host's `model` file): run it only on a host whose provider you mean to reset.
 - `tests/test-no-key-in-env.sh` — `cc teamclaude` never writes a proxy client key or URL userinfo into env.sh; the host's loopback forwarder (127.0.0.1:3456) holds the key. Runs in a throwaway HOME.
 - `tests/test-model-file.sh` — the per-host model file: model commands never touch settings.json; env.sh exports only a model id's characters (hostile contents stay unset and never run, in dash and bash); links replaced, never written through; an old env.sh is named, not rewritten. Throwaway HOME.
+- `tests/test-setup-exit.sh` — every `setup-*` command exits 1 when it fails (missing tool, no answer given, a file it cannot write, a failed gcloud step or login) and 0 when it succeeds (stub tool on PATH, answers on stdin); issue 16. Throwaway HOME.
 - `tests/test-cli-flags.sh` — `--json` (one object on stdout, text on stderr) and `--dry-run` (a sandboxed switch reported by variable name, nothing written outside the sandbox, the direct.env key never printed). Runs in a throwaway HOME.
 - `cc-api-test` — Original curl-based API test (superseded by `cc scan`). Paid: needs `--paid`, like `cc check`/`cc scan`/`cc-scan`.
 - `install.sh` — Adds project dir to PATH.
