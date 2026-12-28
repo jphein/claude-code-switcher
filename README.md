@@ -23,6 +23,9 @@ cc setup-direct     # Anthropic API key for direct API
 cc setup-bedrock    # AWS credentials for Bedrock
 cc setup-vertex     # Google Cloud auth for Vertex AI
 cc setup-foundry    # Azure endpoint + key for AI Foundry
+cc setup-ollama     # Local Ollama URL, model and tier mappings
+cc setup-teamclaude # Local teamclaude proxy (multi-account Teams)
+cc setup-accounts   # Several Teams accounts for rotation
 ```
 
 ## Commands
@@ -37,6 +40,10 @@ cc direct           Direct Anthropic API (API key)
 cc bedrock          Amazon Bedrock (us-west-1)
 cc vertex           Google Vertex AI (us-east5)
 cc foundry          Azure AI Foundry
+cc teamclaude       Local teamclaude reverse proxy (multi-account Teams, :3456)
+cc teamclaude --mitm  Its MITM forward proxy (intercepts HTTPS, TUI activity feed)
+cc ollama           Ollama local models (v0.14+, native /v1/messages)
+cc ollama MODEL     Switch to Ollama and set the model (e.g. cc ollama deepseek-r1:70b)
 
 cc opus             Opus 5.5   -- primary
 cc opus45           Opus 4.5   -- legacy fallback
@@ -44,8 +51,13 @@ cc sonnet           Sonnet 5.5 -- fast + capable
 cc sonnet45         Sonnet 4.5 -- legacy; Claude API retires it 2026-11-30
 cc haiku            Haiku 5.5  -- fastest, cheapest
 
+cc usage            All Teams accounts: token validity, tier, sessions
+cc usage --probe    Same, plus the live rate-limit windows (one API call per account)
+cc account          List the accounts; cc account NAME switches to one
+
 cc check            Test connectivity (free probes; --paid adds paid providers)
 cc scan --paid      Full model matrix — test all 5 models × 5 providers (bills)
+cc version          Show the cc version
 cc help             Show built-in help
 
 cc setup-teams      Info on Claude Teams OAuth
@@ -53,10 +65,20 @@ cc setup-direct     Configure Anthropic API key
 cc setup-bedrock    Configure AWS credentials
 cc setup-vertex     Authenticate with Google Cloud
 cc setup-foundry    Configure Azure AI Foundry
+cc setup-ollama     Configure local Ollama
+cc setup-teamclaude Configure the teamclaude proxy
+cc setup-accounts   Set up several Teams accounts
 
-cc-test             Run local state tests (55 checks)
+cc-test             Local state checks, no API calls. It writes the real
+                    ~/.config/claude-code (the host's model file too): run it
+                    only on a host whose provider you mean to reset.
+tests/*.sh          Hermetic suites in a throwaway HOME: the per-host model
+                    file, --json/--dry-run, and no key in env.sh
 cc-api-test --paid  Test actual API connectivity per provider (bills)
 ```
+
+`--json` and `--dry-run` work anywhere in the arguments; see Scripting below.
+Fast mode (`/fast` in Claude Code) is Opus-only.
 
 ### ⚠️ Only `--paid` spends money: `cc check --paid`, `cc scan --paid`, `cc-scan --paid`, `cc-api-test --paid`
 
@@ -110,7 +132,27 @@ Hit Opus limits?   -->  cc opus45  -->  open new session
 Need speed?        -->  cc sonnet  -->  open new session
 Need cheapest?     -->  cc haiku   -->  open new session
 Back to primary?   -->  cc opus    -->  open new session
+All limits hit?    -->  cc usage --probe, then cc account <least-used>
+No network at all? -->  cc ollama  -->  local models, reduced quality
 ```
+
+## Multi-Account Teams Rotation
+
+Each Teams account gets its own `CLAUDE_CONFIG_DIR` under
+`~/.config/claude-code/accounts/<name>/`, with its own OAuth token and its own
+5-hour and 7-day quota windows. `cc usage --probe` reads every account's windows
+from `api.anthropic.com/api/oauth/usage`; `cc account <name>` writes the config
+dir into `env.sh`, and the next Claude Code session uses that account.
+
+## teamclaude Provider
+
+`cc teamclaude` points Claude Code at a local teamclaude proxy on port 3456 that
+holds several Teams accounts and rotates between them. The proxy's client key
+stays in `~/.config/claude-code/teamclaude.env` and in the host's loopback
+forwarder; `cc` never writes it into `env.sh`. A `# TEAMCLAUDE_MODEL=<name>`
+comment line in `teamclaude.env` pins the proxy's model and is restored on each
+switch. `cc teamclaude --mitm` uses the proxy's MITM mode instead (an HTTPS
+intercept with a live activity feed in its TUI).
 
 ## How It Works
 
@@ -132,16 +174,22 @@ Back to primary?   -->  cc opus    -->  open new session
 ~/Projects/claude-code-switcher/
     cc              Main script (added to PATH via install.sh)
     cc-scan         Model availability matrix (Python, requires httpx)
-    cc-test         Local state test suite (55 checks)
+    cc-usage        Usage and rate-limit windows per Teams account (Python, httpx)
+    cc-test         Local state test suite (writes the real config dir)
     cc-api-test     API connectivity test
+    tests/          Hermetic suites (throwaway HOME): model file, CLI flags, no key in env.sh
+    docs/BACKENDS.md  The provider backlog: what each costs, its account and status
     install.sh      Adds project dir to PATH
     README.md       This doc
 
 ~/.config/claude-code/
-    active-backend  Current provider: teams|direct|bedrock|vertex|foundry
-    env.sh          Sourced by shell for provider env vars
+    active-backend  Current provider: teams|teamclaude|direct|bedrock|vertex|foundry|ollama
+    env.sh          Sourced by shell for provider env vars + account selection
     direct.env      Anthropic API key (from cc setup-direct)
     foundry.env     Azure endpoint + key (from cc setup-foundry)
+    ollama.env      Ollama URL, model and tier mappings (from cc setup-ollama)
+    teamclaude.env  teamclaude proxy URL + client key; optional model pin line
+    accounts/<name>/  One config dir per Teams account (from cc setup-accounts)
 
 ~/.aws/credentials        AWS credentials (from cc setup-bedrock)
 ~/.config/claude-code/model  This host's model (exported as ANTHROPIC_MODEL; --model and /model still win)
